@@ -1,0 +1,21 @@
+[package]
+name = "autopcb-verify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "M0 verification orchestrator: DRC/DFM + 2.5D thermal/IR-drop + CPWG/diff-pair/split-plane SI + 5-axis scoring"
+
+[lints]
+workspace = true
+
+[dependencies]
+autopcb-compute.workspace = true
+autopcb-geom.workspace = true
+autopcb-ir.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+autopcb-backend-cpu.workspace = true
+autopcb-io.workspace = true

@@ -1,0 +1,23 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+*.pdb
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Generated verification, routing & manufacturing outputs
+/out/
+/tmp/
+*.zip
+
+# Private commercial hardware designs & reference PDFs (never push to public repo!)
+/PCB/
+AIPCBLayoutTool.pdf
+*.PcbDoc
+*.SchDoc
+*.epro
+*.epro2

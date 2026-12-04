@@ -1,0 +1,15 @@
+[package]
+name = "autopcb-semantic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Deterministic circuit topology recognition, component role classification, and implicit placement constraint derivation"
+
+[lints]
+workspace = true
+
+[dependencies]
+autopcb-geom.workspace = true
+autopcb-ir.workspace = true
+serde.workspace = true

@@ -1,0 +1,18 @@
+[package]
+name = "autopcb-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Bidirectional KiCad 8/9 and EasyEDA Pro (.epro) adapters plus Gerber X2 / Excellon / BOM / CPL exporters"
+
+[lints]
+workspace = true
+
+[dependencies]
+autopcb-geom.workspace = true
+autopcb-ir.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zip.workspace = true

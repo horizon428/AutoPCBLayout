@@ -1,0 +1,45 @@
+{
+  "ambient_temp_c": 25.0,
+  "power_rails": [
+    {
+      "net_name": "+24V",
+      "voltage_v": 24.0,
+      "max_current_a": 4.5,
+      "max_ir_drop_mv": 100.0,
+      "max_temp_rise_c": 35.0,
+      "source_pins": [{ "designator": "J_PWR", "pad_number": "1" }],
+      "sink_pins": [{ "designator": "U_BUCK", "pad_number": "1" }]
+    }
+  ],
+  "diff_pairs": [
+    {
+      "name": "USB_FS",
+      "pos_net": "USB_DP",
+      "neg_net": "USB_DM",
+      "target_diff_impedance_ohm": 90.0,
+      "max_skew_mm": 0.5,
+      "require_continuous_ref_plane": true
+    }
+  ],
+  "rf_modules": [
+    {
+      "designator": "MOD_WIFI",
+      "module_model": "ESP32-WROOM-32E",
+      "antenna_keepout_poly_mm": [[71.0, 16.0], [80.0, 16.0], [80.0, 34.0], [71.0, 34.0]],
+      "feed_net_name": "RF_FEED",
+      "target_impedance_ohm": 50.0
+    }
+  ],
+  "thermal_sources": [
+    {
+      "designator": "U_BUCK",
+      "power_dissipation_mw": 1500.0,
+      "max_junction_or_case_temp_c": 105.0
+    },
+    {
+      "designator": "U_MCU",
+      "power_dissipation_mw": 350.0,
+      "max_junction_or_case_temp_c": 85.0
+    }
+  ]
+}

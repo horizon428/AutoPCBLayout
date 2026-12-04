@@ -1,0 +1,21 @@
+[package]
+name = "autopcb-place"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "GPU-accelerated 64-population physics-aware PCB auto-placement engine with deterministic zero-overlap legalization"
+
+[lints]
+workspace = true
+
+[dependencies]
+autopcb-geom.workspace = true
+autopcb-ir.workspace = true
+autopcb-semantic.workspace = true
+bytemuck.workspace = true
+pollster.workspace = true
+rayon.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+wgpu.workspace = true

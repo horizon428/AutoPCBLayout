@@ -1,0 +1,17 @@
+[package]
+name = "autopcb-compute"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Zero-overhead coarse-grained heterogeneous ComputeBackend trait, ComputeRouter, and std430 GPU POD layouts"
+
+[lints]
+workspace = true
+
+[dependencies]
+autopcb-geom.workspace = true
+autopcb-ir.workspace = true
+bytemuck.workspace = true
+serde.workspace = true
+thiserror.workspace = true

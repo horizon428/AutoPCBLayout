@@ -1,0 +1,18 @@
+[package]
+name = "autopcb-backend-cuda"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Optional NVIDIA CUDA Turbo backend stub (feature-gated for M3/V2+ scaling)"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+cuda = []
+
+[dependencies]
+autopcb-compute.workspace = true
+autopcb-ir.workspace = true

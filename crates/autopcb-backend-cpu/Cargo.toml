@@ -1,0 +1,16 @@
+[package]
+name = "autopcb-backend-cpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Rayon multi-core CPU-SIMD reference backend and GPU parity golden truth for AutoPCB Compiler"
+
+[lints]
+workspace = true
+
+[dependencies]
+autopcb-compute.workspace = true
+autopcb-geom.workspace = true
+autopcb-ir.workspace = true
+rayon.workspace = true

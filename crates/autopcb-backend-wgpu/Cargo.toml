@@ -1,0 +1,22 @@
+[package]
+name = "autopcb-backend-wgpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Cross-platform wgpu (Vulkan/DX12/Metal) GPU compute backend for AutoPCB Compiler"
+
+[lints]
+workspace = true
+
+[dependencies]
+autopcb-backend-cpu.workspace = true
+autopcb-compute.workspace = true
+autopcb-geom.workspace = true
+autopcb-ir.workspace = true
+bytemuck.workspace = true
+pollster.workspace = true
+wgpu.workspace = true
+
+[dev-dependencies]
+autopcb-io = { path = "../autopcb-io" }

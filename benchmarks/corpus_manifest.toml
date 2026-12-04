@@ -1,0 +1,28 @@
+# AutoPCB Compiler — M0 Benchmark Corpus Manifest (V1 Target Taxonomy)
+# Target scope: <= 300 components, 2L (primary) & 4L (native), STM32F7 and below,
+# 24V / 5A, USB/CAN/RS-485 differential pairs, pre-certified RF modules.
+
+[meta]
+schema_version = "1.0.0"
+target_corpus_size = 30
+max_verify_latency_ms = 2000
+max_physics_rel_error = 0.10
+max_gpu_cpu_parity_error = 0.001
+
+# Bundled executable reference sample (runs in CI & live CLI verification)
+[[boards]]
+id = "REF-01"
+name = "STM32F4 + ESP32-WROOM-32E 24V/5A Industrial Controller (2L)"
+format = "kicad_pcb"
+layers = 2
+path = "samples/stm32_esp32_industrial_2l.kicad_pcb"
+intent = "samples/stm32_esp32_industrial_2l.intent.json"
+profile = "jlcpcb_2l"
+tags = ["stm32f4", "esp32_module", "24v_5a", "usb_diff", "cpwg_50ohm", "bundled"]
+
+# Taxonomy slots for expanding the 30-board open-source regression corpus (KiCad + EasyEDA Pro)
+[taxonomy]
+stm32_industrial_2l_slots = 8    # STM32F1/F4/G4 PLC, IO, RS-485, CAN boards (KiCad + .epro)
+esp32_iot_rf_module_2l_slots = 8 # ESP32/nRF52/LoRa pre-certified module boards with antenna keepouts
+power_motor_24v_5a_2l_slots = 7  # 24V/5A Buck/Boost, stepper/BLDC/relay driver boards
+embedded_4l_standard_slots = 7   # Standard 4L (JLC04161H) STM32F4/F7 + USB/Ethernet/CAN boards

@@ -1,0 +1,56 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/autopcb-geom",
+    "crates/autopcb-ir",
+    "crates/autopcb-io",
+    "crates/autopcb-compute",
+    "crates/autopcb-backend-cpu",
+    "crates/autopcb-backend-wgpu",
+    "crates/autopcb-backend-cuda",
+    "crates/autopcb-semantic",
+    "crates/autopcb-place",
+    "crates/autopcb-route",
+    "crates/autopcb-verify",
+    "crates/autopcb-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["AutoPCB Compiler Contributors"]
+
+[workspace.dependencies]
+autopcb-geom = { path = "crates/autopcb-geom" }
+autopcb-ir = { path = "crates/autopcb-ir" }
+autopcb-io = { path = "crates/autopcb-io" }
+autopcb-compute = { path = "crates/autopcb-compute" }
+autopcb-backend-cpu = { path = "crates/autopcb-backend-cpu" }
+autopcb-backend-wgpu = { path = "crates/autopcb-backend-wgpu" }
+autopcb-backend-cuda = { path = "crates/autopcb-backend-cuda" }
+autopcb-semantic = { path = "crates/autopcb-semantic" }
+autopcb-place = { path = "crates/autopcb-place" }
+autopcb-route = { path = "crates/autopcb-route" }
+autopcb-verify = { path = "crates/autopcb-verify" }
+
+blake3 = { version = "1.5", features = ["pure"] }
+bytemuck = { version = "1.21", features = ["derive"] }
+clap = { version = "4.5", features = ["derive"] }
+pollster = "0.4"
+rayon = "1.10"
+schemars = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+slotmap = { version = "1.0", features = ["serde"] }
+thiserror = "2.0"
+wgpu = "24"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "allow", priority = -1 }
