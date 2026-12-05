@@ -534,7 +534,9 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             )?;
 
             let kicad_path = out_dir.join("compiled.kicad_pcb");
+            let epro_path = out_dir.join("compiled.epro");
             KiCadAdapter.export(&routed.board, &kicad_path)?;
+            EproAdapter.export(&routed.board, &epro_path)?;
             if export_fab {
                 let bundle = FabBundle::generate(&routed.board)?;
                 bundle.write_zip(&out_dir.join("fab_bundle.zip"))?;
@@ -553,7 +555,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let fr = &routed.report.final_route;
             eprintln!(
-                "Compiled '{}' end-to-end in {:.1} ms | Place: Top={}/Bot={}, Align={:.1}% | Route: {:.1}% ({}/{} nets, conflicts={}, wire={:.1}mm, vias={}+{}stitch, SI={:.1}->{:.1}, shove comp={}/trace={}, gloss={}/-{}bends) | M0 Verify: {}/100 (risks={})",
+                "Compiled '{}' end-to-end in {:.1} ms | Place: Top={}/Bot={}, Align={:.1}% | Route: {:.1}% ({}/{} nets, conflicts={}, wire={:.1}mm, vias={}+{}stitch, SI={:.1}->{:.1}, shove comp={}/trace={}, gloss={}/-{}bends, legalize nudge={}/trim={}) | M0 Verify: {}/100 (fab_gate={}, risks={})",
                 board.metadata.title,
                 total_ms,
                 placed.report.top_component_count,
@@ -572,18 +574,23 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 fr.traces_shoved,
                 fr.traces_glossed,
                 fr.bends_removed,
+                fr.copper_legalized_nudges,
+                fr.copper_legalized_trims,
                 vres.report.overall_score,
+                vres.report.fab_gate_passed,
                 vres.report.risk_items.len(),
             );
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
                     "compiled_kicad_pcb": kicad_path.display().to_string(),
+                    "compiled_epro": epro_path.display().to_string(),
                     "review_studio_html": html_path.display().to_string(),
                     "elapsed_ms": total_ms,
                     "placement": placed.report,
                     "routing": routed.report,
                     "verify_score": vres.report.overall_score,
+                    "fab_gate_passed": vres.report.fab_gate_passed,
                     "verify_risks": vres.report.risk_items.len(),
                 }))?
             );
@@ -734,11 +741,12 @@ mod tests {
         });
         let list_resp = handle_mcp_request(&list_req).expect("tools/list response");
         let tools = list_resp["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 5);
+        assert_eq!(tools.len(), 6);
         let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         assert_eq!(
             names,
             vec![
+                "analyze_board",
                 "inspect_board",
                 "place_board",
                 "compile_board",

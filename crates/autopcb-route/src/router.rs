@@ -2,6 +2,7 @@
 //! Collinear Segment Simplifier, Dual-Side GND Pour & Return-Path Stitching Vias.
 
 use crate::grid::{GridPt, RoutingGrid, OWNER_FREE, OWNER_HARD_BLOCK};
+use crate::legalize_copper::legalize_routed_copper;
 use autopcb_geom::{Nm, Point2, PolygonWithHoles, Segment2};
 use autopcb_ir::{
     CanonicalBoard, CopperZone, KeepoutKind, NetId, PadId, ThermalReliefSpec, Track,
@@ -25,6 +26,8 @@ pub struct RouteConfig {
     pub via_drill_um: i64,
     pub add_gnd_pour_and_stitching: bool,
     pub enable_shove_and_gloss: bool,
+    pub legalize_copper_drc: bool,
+    pub max_astar_expansions: usize,
 }
 
 impl Default for RouteConfig {
@@ -39,6 +42,8 @@ impl Default for RouteConfig {
             via_drill_um: 300,
             add_gnd_pour_and_stitching: true,
             enable_shove_and_gloss: true,
+            legalize_copper_drc: true,
+            max_astar_expansions: 32_000,
         }
     }
 }
@@ -104,6 +109,10 @@ pub struct RouteReport {
     pub traces_glossed: usize,
     #[serde(default)]
     pub bends_removed: usize,
+    #[serde(default)]
+    pub copper_legalized_nudges: usize,
+    #[serde(default)]
+    pub copper_legalized_trims: usize,
     #[serde(default)]
     pub width_tier_stats: Vec<WidthTierStat>,
     #[serde(default)]
@@ -407,6 +416,7 @@ pub fn route_board_in_place(
                     allow_soft_sharing,
                     0.28, // mild bend penalty keeps initial paths straight instead of zig-zag staircases
                     0.0,
+                    config.max_astar_expansions,
                     &mut g_score,
                     &mut came_from,
                     &mut came_dir,
@@ -436,6 +446,7 @@ pub fn route_board_in_place(
                         allow_soft_sharing,
                         0.28,
                         0.0,
+                        config.max_astar_expansions,
                         &mut g_score,
                         &mut came_from,
                         &mut came_dir,
@@ -499,26 +510,34 @@ pub fn route_board_in_place(
         pres_cost = (pres_cost * 1.45).min(60.0);
     }
 
-    // 2b & 2c. Topological Trace Push-and-Shove + Whole-Board Trace Glossing & 45° Straightening!
+    // 2b & 2c. 2-Pass Topological Trace Push-and-Shove + Whole-Board Trace Glossing & 45° Straightening!
     let mut traces_shoved = 0usize;
     let mut traces_glossed = 0usize;
     let mut bends_removed = 0usize;
     if config.enable_shove_and_gloss {
-        traces_shoved = push_and_shove_unrouted_nets(
-            &mut grid,
-            &mut routed_nets,
-            &net_half_w_um,
-            &mut g_score,
-            &mut came_from,
-            &mut came_dir,
-            &mut visited_stamp,
-            &mut cur_stamp,
-            &mut heap,
-        );
+        for _ in 0..2 {
+            let s = push_and_shove_unrouted_nets(
+                &mut grid,
+                &mut routed_nets,
+                &net_half_w_um,
+                config.max_astar_expansions,
+                &mut g_score,
+                &mut came_from,
+                &mut came_dir,
+                &mut visited_stamp,
+                &mut cur_stamp,
+                &mut heap,
+            );
+            traces_shoved += s;
+            if s == 0 {
+                break;
+            }
+        }
         let (glossed, bends) = gloss_and_straighten_all_nets(
             &mut grid,
             &mut routed_nets,
             &net_half_w_um,
+            config.max_astar_expansions,
             &mut g_score,
             &mut came_from,
             &mut came_dir,
@@ -766,6 +785,14 @@ pub fn route_board_in_place(
     } else {
         (0, 0)
     };
+
+    // 5. Continuous-Geometry Sub-Grid Copper DRC Legalizer (resolves 0.089-0.125mm grid pinches -> >= 0.132mm!)
+    let (copper_legalized_nudges, copper_legalized_trims) = if config.legalize_copper_drc {
+        let leg = legalize_routed_copper(board, 127, 132);
+        (leg.vertices_nudged + leg.vias_nudged, leg.segments_trimmed)
+    } else {
+        (0, 0)
+    };
     let completion_pct = if total_conns == 0 {
         100.0
     } else {
@@ -821,6 +848,8 @@ pub fn route_board_in_place(
         traces_shoved,
         traces_glossed,
         bends_removed,
+        copper_legalized_nudges,
+        copper_legalized_trims,
         width_tier_stats,
         priority_tier_stats,
         worst_nets,
@@ -898,6 +927,7 @@ fn astar_route_pair(
     allow_soft_sharing: bool,
     bend_penalty: f32,
     xtalk_spacing_bias: f32,
+    max_expansions: usize,
     g_score: &mut [f32],
     came_from: &mut [u32],
     came_dir: &mut [u8],
@@ -942,16 +972,20 @@ fn astar_route_pair(
     ];
 
     let plane = grid.nx * grid.ny;
-    let max_expansions = 38_000usize;
     let mut expansions = 0usize;
     let mut found_idx: Option<usize> = None;
     let need_wide_static = my_hw_um >= 140; // >= 280um power/RF trunks need 4-neighbor static pad clearance!
     let via_step_cost = if prefer_top_layer { 26.0f32 } else { 5.5f32 };
+    let base_dist = heur(start.x, start.y, start.layer);
+    let max_g_limit = (base_dist * 4.0 + 55.0).max(95.0);
 
     while let Some(top) = heap.pop() {
         let u = top.idx;
         if top.g_cost > g_score[u] + 1e-4 {
             continue;
+        }
+        if !allow_soft_sharing && top.g_cost > max_g_limit {
+            break;
         }
         if u == goal_idx || (u != start_idx && same_net_core.contains(&u) && same_net_core.contains(&goal_idx)) {
             found_idx = Some(u);
@@ -1186,6 +1220,31 @@ fn check_cell_clearance(
     let ny = grid.ny as i32;
     let cx = x as i32;
     let cy = y as i32;
+    let center_c = grid.idx(layer, y, x);
+
+    // 3x-5x Fast-Path: for standard 0.15/0.20mm traces (`my_hw_um <= 105`), if no wide trace/via
+    // (`hw >= 140`) exists within `±2` cells (`dyn_wide_occ == 0`), we ONLY need to inspect the 3x3 `±1` box!
+    if my_hw_um <= 105 && grid.dyn_wide_occ[center_c] == 0 {
+        for dy in -1..=1 {
+            let yy = cy + dy;
+            if yy < 0 || yy >= ny {
+                continue;
+            }
+            for dx in -1..=1 {
+                let xx = cx + dx;
+                if xx < 0 || xx >= nx {
+                    continue;
+                }
+                let c = grid.idx(layer, yy as usize, xx as usize);
+                let occ = grid.dyn_occ[c];
+                if occ > 0 && !(occ == 1 && grid.dyn_single_net[c] == net_dense) {
+                    clash = clash.saturating_add(occ);
+                }
+            }
+        }
+        return (clash == 0, clash);
+    }
+
     let search_r: i32 = if my_hw_um >= 160 { 3 } else { 2 };
 
     for dy in -search_r..=search_r {
@@ -1338,6 +1397,7 @@ fn claim_net(grid: &mut RoutingGrid, rn: &mut RoutedNet) {
     }
 
     rn.claimed_cells = cell_hw_map.into_iter().collect();
+    let plane = grid.nx * grid.ny;
     for &(c, hw) in &rn.claimed_cells {
         grid.dyn_occ[c] = grid.dyn_occ[c].saturating_add(1);
         if grid.dyn_occ[c] == 1 {
@@ -1347,15 +1407,58 @@ fn claim_net(grid: &mut RoutingGrid, rn: &mut RoutedNet) {
             grid.dyn_single_net[c] = OWNER_FREE;
             grid.dyn_hw_um[c] = grid.dyn_hw_um[c].max(hw);
         }
+        if hw >= 140 {
+            let l = c / plane;
+            let rem = c % plane;
+            let cy = (rem / grid.nx) as i32;
+            let cx = (rem % grid.nx) as i32;
+            for dy in -2..=2 {
+                let yy = cy + dy;
+                if yy < 0 || yy >= ny {
+                    continue;
+                }
+                for dx in -2..=2 {
+                    let xx = cx + dx;
+                    if xx < 0 || xx >= nx {
+                        continue;
+                    }
+                    let wc = grid.idx(l, yy as usize, xx as usize);
+                    grid.dyn_wide_occ[wc] = grid.dyn_wide_occ[wc].saturating_add(1);
+                }
+            }
+        }
     }
 }
 
 fn unclaim_net(grid: &mut RoutingGrid, rn: &mut RoutedNet) {
-    for &(c, _) in &rn.claimed_cells {
+    let plane = grid.nx * grid.ny;
+    let nx = grid.nx as i32;
+    let ny = grid.ny as i32;
+    for &(c, hw) in &rn.claimed_cells {
         grid.dyn_occ[c] = grid.dyn_occ[c].saturating_sub(1);
         if grid.dyn_occ[c] == 0 {
             grid.dyn_single_net[c] = OWNER_FREE;
             grid.dyn_hw_um[c] = 0;
+        }
+        if hw >= 140 {
+            let l = c / plane;
+            let rem = c % plane;
+            let cy = (rem / grid.nx) as i32;
+            let cx = (rem % grid.nx) as i32;
+            for dy in -2..=2 {
+                let yy = cy + dy;
+                if yy < 0 || yy >= ny {
+                    continue;
+                }
+                for dx in -2..=2 {
+                    let xx = cx + dx;
+                    if xx < 0 || xx >= nx {
+                        continue;
+                    }
+                    let wc = grid.idx(l, yy as usize, xx as usize);
+                    grid.dyn_wide_occ[wc] = grid.dyn_wide_occ[wc].saturating_sub(1);
+                }
+            }
         }
     }
     rn.claimed_cells.clear();
@@ -1559,6 +1662,7 @@ fn push_and_shove_unrouted_nets(
     grid: &mut RoutingGrid,
     routed_nets: &mut [RoutedNet],
     net_half_w_um: &[u16],
+    max_expansions: usize,
     g_score: &mut [f32],
     came_from: &mut [u32],
     came_dir: &mut [u8],
@@ -1612,6 +1716,7 @@ fn push_and_shove_unrouted_nets(
                 true,
                 0.35,
                 0.0,
+                max_expansions,
                 g_score,
                 came_from,
                 came_dir,
@@ -1641,6 +1746,7 @@ fn push_and_shove_unrouted_nets(
                     true,
                     0.35,
                     0.0,
+                    max_expansions,
                     g_score,
                     came_from,
                     came_dir,
@@ -1735,6 +1841,7 @@ fn push_and_shove_unrouted_nets(
                         net_half_w_um,
                         0.45,
                         0.15,
+                        max_expansions,
                         g_score,
                         came_from,
                         came_dir,
@@ -1862,6 +1969,7 @@ fn reroute_net_strict(
     net_half_w_um: &[u16],
     bend_penalty: f32,
     xtalk_spacing_bias: f32,
+    max_expansions: usize,
     g_score: &mut [f32],
     came_from: &mut [u32],
     came_dir: &mut [u8],
@@ -1898,6 +2006,7 @@ fn reroute_net_strict(
             false,
             bend_penalty,
             xtalk_spacing_bias,
+            max_expansions,
             g_score,
             came_from,
             came_dir,
@@ -1925,6 +2034,7 @@ fn reroute_net_strict(
                 false,
                 bend_penalty,
                 xtalk_spacing_bias,
+                max_expansions,
                 g_score,
                 came_from,
                 came_dir,
@@ -2001,6 +2111,7 @@ fn gloss_and_straighten_all_nets(
     grid: &mut RoutingGrid,
     routed_nets: &mut [RoutedNet],
     net_half_w_um: &[u16],
+    max_expansions: usize,
     g_score: &mut [f32],
     came_from: &mut [u32],
     came_dir: &mut [u8],
@@ -2030,6 +2141,7 @@ fn gloss_and_straighten_all_nets(
             net_half_w_um,
             0.75, // strong straightness preference
             0.25, // gently spread parallel traces apart to lower crosstalk
+            max_expansions,
             g_score,
             came_from,
             came_dir,

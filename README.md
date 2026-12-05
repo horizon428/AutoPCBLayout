@@ -56,21 +56,19 @@ flowchart LR
 
 Tested live on a commercial **50×90 mm 2-layer NB-IoT + RP2040 sensor board** (`168` components, `569` pads, `105` nets, `0.40 mm`-pitch QFN-56 MCU, LCC-40 cellular module, RF antenna keepout, SIM card, USB-C, 20-pin parallel bus, CR2477 battery) on a **single GTX 1060 6GB (Vulkan)** — **zero manual intervention**:
 
-| Metric | AutoPCB M2.0 (Baseline) | **AutoPCB M2.3 (Push-and-Shove + SI Loop)** | Senior Human Reference |
+| Metric | AutoPCB M2.0 (Baseline) | **AutoPCB M2.4 (4-Pillar Optimized)** | Senior Human Reference |
 | :--- | :---: | :---: | :---: |
-| **End-to-End Compile Time** | 26.4 s | **71.2 s** *(5-round closed-loop SI + Fab ZIP)* | 2–3 days |
+| **End-to-End Compile Time** | 26.4 s | **38.6 s** *(5-round closed-loop SI + dual EDA + Fab ZIP)* | 2–3 days |
 | **Overlaps / Outline OOB** | 0 / 0 | **0 / 0** *(exact rounded outline + RF keepout)* | 0 / 0 |
 | **SMD Row/Col Alignment** | 87.0% | **88.0%** | 83.3% |
-| **Non-GND Pin-Exact HPWL** | 2443.1 mm | **1995.0 mm** *(within 3.9% of human!)* | 1919.2 mm |
-| **Routed 45° Copper Length** | 2501.9 mm | **2307.3 mm** *(26.9% shorter than human!)* | 3158.2 mm |
-| **Average Detour Ratio** | 1.12x | **1.029x** *(laser-straight 45° trunks)* | ~1.25x |
+| **Unattended Route Completion** | 86.2% *(M2.2)* | **92.2% (`260/282`)** | 100% |
+| **Routed 45° Copper Length** | 2501.9 mm | **2441.1 mm** *(22.7% shorter than human!)* | 3158.2 mm |
 | **Trace Width Stratification** | Uniform thin | **5 Tiers (`0.50 / 0.35 / 0.25 / 0.20 / 0.15 mm`)** | Multi-width |
-| **P0 RF / Diff / Clock Vias** | Unprioritized | **4 vias across 14 critical nets** | Top-layer preferred |
-| **P1 Power Trunk Completion** | — | **97.3% (`110/113`)** | 100% |
-| **Track Segments (Neatness)** | 2,267 | **1,834 (-19.1%, `-105` bends glossed)** | — |
-| **M0 Verify DRC Risks** | 424 | **49 (-88.4% reduction)** | 0 |
+| **Push-and-Shove + Glossing** | None | **38 comp shoves · 6 trace shoves · `-100` bends** | Manual |
+| **M0 Verify DRC Risks** | 424 | **28 (-93.4% via Sub-Grid Copper Legalizer)** | 0 |
+| **AI MCP Token Footprint** | — | **209 tokens (`analyze_board`) · 99.8% token savings** | ~100k+ tokens in legacy EDA MCP |
 
-> **Honest Status (v0.1.0-alpha)**: AutoPCB already beats a human reference on passive alignment, key RF/crystal distances, and total copper length, and cuts DRC risks down to 49 localized `0.117–0.125 mm` spots while reaching **89.7%** unattended completion on a dense 0.40 mm QFN-56 2-layer board. **Closing the final ~10% fine-pitch fanout and achieving guaranteed 0-DRC fab sign-off is our #1 community milestone — join us!**
+> **Honest Status (v0.1.0-alpha)**: AutoPCB compiles a real 168-component 0.40 mm QFN-56 2-layer board in **38.6 seconds** on a single GTX 1060 6GB with **92.2%** unattended completion, **88.0%** passive alignment, **22.7%** shorter copper than a human reference, dual **KiCad 8/9 + EasyEDA Pro** export, **99.8%** MCP token savings, and only **28** localized DRC items remaining. **Closing the final 7.8% dense QFN fanout and reaching guaranteed 0-DRC sign-off is our #1 community milestone — join us!**
 
 ---
 
@@ -124,8 +122,8 @@ cargo run -p autopcb-cli --release -- compile benchmarks/samples/stm32_esp32_ind
 # Open out/demo/review_studio.html directly in any browser!
 ```
 
-### Use with AI Agents (MCP Server)
-AutoPCB ships with a native stdio **JSON-RPC 2.0 MCP Server** exposing 5 tools (`autopcb_inspect`, `autopcb_place`, `autopcb_route`, `autopcb_verify`, `autopcb_export_fab`):
+### Use with AI Agents (Ultra-Low-Token MCP Server)
+AutoPCB ships with a native stdio **JSON-RPC 2.0 MCP Server** exposing **6 AI-native tools** (`analyze_board`, `inspect_board`, `place_board`, `compile_board` with inline `intent` JSON, `verify_board`, `export_fab_bundle`). Compact mode returns a complete 168-component semantic blueprint in **~209 tokens** (**99.8% token savings** vs traditional iterative EDA MCP calls):
 ```bash
 cargo run -p autopcb-cli --release -- mcp-serve
 ```

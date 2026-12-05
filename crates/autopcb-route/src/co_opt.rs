@@ -129,12 +129,14 @@ pub fn co_optimize_place_and_route(
     let board_bbox = input_board.board_bbox()?;
     let board_origin = board_bbox.min;
 
-    // Inner exploratory rounds use slightly leaner PathFinder iterations (12) + full Trace Push-and-Shove & Glossing
-    // so 5 closed-loop SI rounds finish fast while accurately measuring true routing & SI gradients!
+    // Inner exploratory rounds use lean PathFinder iterations (10) + fast A* budget (16k) + Trace PNS & Glossing
+    // so 5 closed-loop SI rounds finish in ~15-25s while accurately measuring true routing & SI gradients!
     let inner_route_cfg = RouteConfig {
-        max_pathfinder_iters: route_cfg.max_pathfinder_iters.min(12),
+        max_pathfinder_iters: route_cfg.max_pathfinder_iters.min(10),
+        max_astar_expansions: 16_000,
         add_gnd_pour_and_stitching: false,
         enable_shove_and_gloss: true,
+        legalize_copper_drc: false,
         ..route_cfg
     };
 

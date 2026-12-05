@@ -990,8 +990,13 @@ pub fn write_kicad_pcb_string(board: &CanonicalBoard) -> String {
             fmt_mm(zone.min_thickness.to_mm_f64())
         ));
         if let Some(tr) = zone.thermal_relief {
+            let fill_kw = if zone.filled_polygons.is_empty() {
+                "fill"
+            } else {
+                "fill yes"
+            };
             out.push_str(&format!(
-                "\t\t(fill yes (thermal_gap {}) (thermal_bridge_width {}))\n",
+                "\t\t({fill_kw} (thermal_gap {}) (thermal_bridge_width {}))\n",
                 fmt_mm(tr.gap.to_mm_f64()),
                 fmt_mm(tr.bridge_width.to_mm_f64())
             ));

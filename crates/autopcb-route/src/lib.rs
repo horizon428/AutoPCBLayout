@@ -3,6 +3,7 @@
 
 pub mod co_opt;
 pub mod grid;
+pub mod legalize_copper;
 pub mod router;
 pub mod si_model;
 
@@ -11,6 +12,7 @@ use autopcb_semantic::{analyze_board, SemanticAnalysis};
 use thiserror::Error;
 
 pub use co_opt::{co_optimize_place_and_route, CoOptConfig, CoOptReport, CoOptRoundLog};
+pub use legalize_copper::{legalize_routed_copper, CopperLegalizeReport};
 pub use router::{route_board_in_place, NetRouteMetric, RouteConfig, RouteReport};
 pub use si_model::{evaluate_board_si, BoardSiMetrics};
 
