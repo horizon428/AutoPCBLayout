@@ -555,7 +555,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let fr = &routed.report.final_route;
             eprintln!(
-                "Compiled '{}' end-to-end in {:.1} ms | Place: Top={}/Bot={}, Align={:.1}% | Route: {:.1}% ({}/{} nets, conflicts={}, wire={:.1}mm, vias={}+{}stitch, SI={:.1}->{:.1}, shove comp={}/trace={}, gloss={}/-{}bends, legalize nudge={}/trim={}) | M0 Verify: {}/100 (fab_gate={}, risks={})",
+                "Compiled '{}' end-to-end in {:.1} ms | Place: Top={}/Bot={}, Align={:.1}% | Route: {:.1}% ({}/{} nets, conflicts={}, crossings={}, wire={:.1}mm, vias={}+{}stitch, SI={:.1}->{:.1}, shove comp={}/trace={}, gloss={}/-{}bends, legalize nudge={}/trim={}) | M0 Verify: {}/100 (fab_gate={}, risks={})",
                 board.metadata.title,
                 total_ms,
                 placed.report.top_component_count,
@@ -565,6 +565,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 fr.fully_routed_nets,
                 fr.total_signal_nets,
                 fr.conflict_cells,
+                fr.same_layer_crossings,
                 fr.total_wire_length_mm,
                 fr.total_vias,
                 fr.gnd_stitching_vias,

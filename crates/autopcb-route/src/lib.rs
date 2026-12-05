@@ -2,19 +2,26 @@
 //! Stitching Via generator, and closed-loop Place+Route Co-Optimizer (`autopcb-route`).
 
 pub mod co_opt;
+pub mod diff_meander;
+pub mod em_fields;
 pub mod grid;
 pub mod legalize_copper;
+pub mod post_emc;
 pub mod router;
 pub mod si_model;
+pub mod topology;
 
 use autopcb_ir::CanonicalBoard;
 use autopcb_semantic::{analyze_board, SemanticAnalysis};
 use thiserror::Error;
 
 pub use co_opt::{co_optimize_place_and_route, CoOptConfig, CoOptReport, CoOptRoundLog};
+pub use diff_meander::{detect_differential_pairs, match_differential_pairs_in_place, DiffMatchReport, DiffPairSpec};
 pub use legalize_copper::{legalize_routed_copper, CopperLegalizeReport};
+pub use post_emc::{harden_post_route_emc_and_silkscreen, PostEmcReport};
 pub use router::{route_board_in_place, NetRouteMetric, RouteConfig, RouteReport};
 pub use si_model::{evaluate_board_si, BoardSiMetrics};
+pub use topology::SignalTopologyKind;
 
 #[derive(Debug, Error)]
 pub enum RouteError {
@@ -147,6 +154,7 @@ mod tests {
         let routed = co_optimize_board(&placed.board, RouteConfig::default(), CoOptConfig::default())
             .expect("co-opt route ok");
         assert_eq!(routed.report.final_route.conflict_cells, 0);
+        assert_eq!(routed.report.final_route.same_layer_crossings, 0);
         assert!((routed.report.final_completion_pct - 100.0).abs() < 1e-3);
         assert!(routed.report.final_route.total_track_segments > 0);
         assert_eq!(routed.report.final_route.gnd_pour_zones, 2);

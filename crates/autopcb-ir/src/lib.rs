@@ -19,12 +19,12 @@ pub use ids::{
     ZoneId,
 };
 pub use intent::{
-    CircuitIntentIR, DiffPairConstraint, PinRef, PowerRailConstraint, RfModuleConstraint,
-    ThermalSourceSpec,
+    CircuitIntentIR, DiffCouplingMode, DiffPairConstraint, PinRef, PowerRailConstraint,
+    RfModuleConstraint, SignalPhysicsSpec, ThermalSourceSpec,
 };
 pub use report::{
-    DimensionScores, GridMeta, OverlayFiles, PhysicsSummary, ReviewReport, RiskCategory, RiskItem,
-    RiskSeverity, SuggestedAction, WorstIrDrop,
+    DimensionScores, GridMeta, OverlayFiles, PdnEmcSummary, PhysicsSummary, ReviewReport,
+    RiskCategory, RiskItem, RiskSeverity, SuggestedAction, WorstIrDrop,
 };
 pub use soa::{SoABoardView, SoACompileError, TileDirtyMask};
 pub use stackup::{Stackup, StackupLayer};

@@ -1,12 +1,14 @@
 use crate::si_rf::{SiRfFinding, SiRfFindingKind};
 use autopcb_compute::{DrcRuleKind, RawDrcViolation, ThermalIrDropResult};
 use autopcb_ir::{
-    CanonicalBoard, DimensionScores, FabProfile, GridMeta, OverlayFiles, PhysicsSummary,
-    ReviewReport, RiskCategory, RiskItem, RiskSeverity, SuggestedAction, WorstIrDrop,
+    CanonicalBoard, DimensionScores, FabProfile, GridMeta, OverlayFiles, PdnEmcSummary,
+    PhysicsSummary, ReviewReport, RiskCategory, RiskItem, RiskSeverity, SuggestedAction,
+    WorstIrDrop,
 };
 
-/// Synthesizes DRC violations, 2.5D thermal/IR-drop telemetry, and SI/RF findings into
-/// an AI-friendly, beginner-readable `ReviewReport` with 5-axis health scores & Chinese explanations.
+/// Synthesizes DRC violations, 2.5D thermal/IR-drop telemetry, SI/RF findings, and M3-T3 PDN/EMC
+/// analysis into an AI-friendly, beginner-readable `ReviewReport` with 5-axis health scores.
+#[allow(clippy::too_many_arguments)]
 pub fn synthesize_review_report(
     board: &CanonicalBoard,
     profile: &FabProfile,
@@ -14,6 +16,7 @@ pub fn synthesize_review_report(
     drc_violations: &[RawDrcViolation],
     thermal_res: Option<&ThermalIrDropResult>,
     si_findings: &[SiRfFinding],
+    pdn_emc: Option<&PdnEmcSummary>,
     include_overlay_paths: bool,
 ) -> ReviewReport {
     let mut risk_items: Vec<RiskItem> = Vec::new();
@@ -352,6 +355,7 @@ pub fn synthesize_review_report(
             ambient_temp_c,
             worst_ir_drop,
             drc_violation_count: drc_violations.len() as u32,
+            pdn_emc: pdn_emc.cloned(),
         },
         risk_items,
         overlays,

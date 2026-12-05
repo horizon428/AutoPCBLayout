@@ -41,6 +41,30 @@ pub struct PhysicsSummary {
     pub ambient_temp_c: f32,
     pub worst_ir_drop: Option<WorstIrDrop>,
     pub drc_violation_count: u32,
+    /// M3-T3 Frequency-Domain PDN & Board-Level EMC summary (Hall §6.3/§10.3 + Johnson §13.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdn_emc: Option<PdnEmcSummary>,
+}
+
+/// Compact frequency-domain PDN impedance & board-level EMC telemetry.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PdnEmcSummary {
+    /// Fundamental parallel-plate board cavity resonance frequency `f_10` in MHz (Johnson §13.9).
+    pub cavity_f10_mhz: f32,
+    /// Secondary board cavity resonance frequency `f_01` in MHz.
+    pub cavity_f01_mhz: f32,
+    /// Worst-case power rail peak impedance `|Z_PDN(f)|` across 100 kHz – 1 GHz (Ohms).
+    pub worst_pdn_peak_ohm: f32,
+    /// Frequency (MHz) of the worst PDN parallel anti-resonance peak (Hall §10.3).
+    pub worst_pdn_peak_freq_mhz: f32,
+    /// Name of the power rail with the highest AC impedance peak.
+    pub worst_pdn_rail: Option<String>,
+    /// Number of power rails analyzed in frequency domain.
+    pub power_rails_analyzed: u32,
+    /// Maximum DC-DC switching current loop area `A` in `mm^2` (Hall §10.1 DM radiation).
+    pub max_switching_loop_area_mm2: f32,
+    /// Average GND stitching via spacing estimate (mm).
+    pub avg_gnd_via_pitch_mm: f32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

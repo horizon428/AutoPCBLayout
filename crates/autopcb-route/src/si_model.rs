@@ -9,7 +9,7 @@
 
 use crate::router::{NetRouteMetric, RouteReport};
 use autopcb_ir::{CanonicalBoard, NetId, TrackGeometry};
-use autopcb_semantic::{PriorityTier, SemanticAnalysis};
+use autopcb_semantic::{PriorityTier, SemanticAnalysis, StackupRegime};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -26,6 +26,10 @@ pub struct BoardSiMetrics {
     pub total_bends: usize,
     pub avg_bends_per_conn: f64,
     pub crosstalk_energy: f64,
+    /// Total length (mm) of protected P0 high-speed traces crossing foreign copper cuts on the
+    /// opposite reference layer (Hall §6.1 slotline hazard).
+    #[serde(default)]
+    pub return_plane_split_mm: f64,
     pub pin_hpwl_mm: f64,
 }
 
@@ -36,7 +40,11 @@ struct SegInfo {
     x1: f64,
     y1: f64,
     net: NetId,
-    si_w: f64,
+    agg: f64,
+    vic: f64,
+    sat_len_mm: f64,
+    risetime_ns: f64,
+    protect_corridor: bool,
     /// 0 = Horizontal, 1 = Vertical, 2 = +45°, 3 = -45°, 4 = Other
     orient: u8,
 }
@@ -51,14 +59,11 @@ pub fn evaluate_board_si(
     // Map net name -> NetId & SI rule weight
     let mut name_to_rule: HashMap<&str, (PriorityTier, f64, bool)> =
         HashMap::with_capacity(board.nets.len());
-    let mut nid_to_weight: HashMap<NetId, f64> = HashMap::with_capacity(board.nets.len());
     for (nid, net) in &board.nets {
         if let Some(r) = semantics.net_rules.get(&nid) {
             name_to_rule.insert(net.name.as_str(), (r.tier, r.si_weight as f64, r.top_only_preferred));
-            nid_to_weight.insert(nid, r.si_weight as f64);
         } else {
             name_to_rule.insert(net.name.as_str(), (PriorityTier::P3Standard, 1.0, false));
-            nid_to_weight.insert(nid, 1.0);
         }
     }
 
@@ -120,21 +125,32 @@ pub fn evaluate_board_si(
                 4
             };
             let l_idx = usize::from(tr.layer != 0);
-            let si_w = nid_to_weight.get(&nid).copied().unwrap_or(1.0);
+            let prof = semantics.physics.net_profiles.get(&nid);
+            let agg = prof.map(|p| p.aggressor_strength as f64).unwrap_or(1.0);
+            let vic = prof.map(|p| p.victim_sensitivity as f64).unwrap_or(1.0);
+            let tr_ns = prof.map(|p| p.risetime_ns as f64).unwrap_or(5.0).max(0.08);
+            let v_mm_ns = prof.map(|p| p.velocity_mm_per_ns as f64).unwrap_or(165.0);
+            // Hall §3.2 / Johnson §5.3.2.4 NEXT saturation length: X_sat = v * Tr / 2
+            let sat_len_mm = (0.5 * v_mm_ns * tr_ns).max(5.0);
+            let protect_corridor = prof.map(|p| p.protect_return_corridor).unwrap_or(false);
             segs_by_layer[l_idx].push(SegInfo {
                 x0,
                 y0,
                 x1,
                 y1,
                 net: nid,
-                si_w,
+                agg,
+                vic,
+                sat_len_mm,
+                risetime_ns: tr_ns,
+                protect_corridor,
                 orient,
             });
         }
     }
 
-    // Estimate bends = total non-trivial track segments minus routed connections (each clean straight
-    // connection needs ~1-2 segments; excess segments indicate bends/staircases)
+    // Estimate bends = total non-trivial track segments minus routed connections.
+    // Recalibrated per Howard Johnson §5.3.1.5 (< 2 Gbps bends are benign compared to return splits & crosstalk).
     let total_segs = route_report.total_track_segments;
     let total_bends = total_segs.saturating_sub(route_report.routed_connections);
     let avg_bends_per_conn = if route_report.routed_connections > 0 {
@@ -142,10 +158,30 @@ pub fn evaluate_board_si(
     } else {
         0.0
     };
-    let bend_penalty = total_bends as f64 * 0.18;
+    let bend_penalty = total_bends as f64 * 0.09;
 
-    // Fast parallel crosstalk scan per layer (only H-H and V-V parallel tracks within 0.65 mm!)
+    // M3-T1 Physics-grounded parallel crosstalk scan (Hall Ch. 3 NEXT saturation + microstrip FEXT + Lorentzian 1/(1+(S/H)^2))
+    let regime = semantics.physics.regime_or_default();
+    let h_eff = match regime {
+        StackupRegime::MultiLayerReference => (semantics.physics.ref_dielectric_h_mm as f64).clamp(0.10, 0.50),
+        StackupRegime::TwoLayerCpwg => 0.35,
+    };
+    let h2 = h_eff * h_eff;
     let mut crosstalk_energy = 0.0f64;
+    let eval_pair_xtalk = |a: &SegInfo, b: &SegInfo, ov: f64, s: f64, is_microstrip: bool| -> f64 {
+        let lorentz = 1.0 / (1.0 + (s * s) / h2);
+        // Directional aggressor -> victim coupling (takes worst direction)
+        let ab_next = ov.min(a.sat_len_mm) / a.sat_len_mm.min(40.0);
+        let ab_fext = if is_microstrip { (ov / a.risetime_ns) * 0.04 } else { 0.0 };
+        let ab = a.agg * b.vic * (ab_next + ab_fext);
+
+        let ba_next = ov.min(b.sat_len_mm) / b.sat_len_mm.min(40.0);
+        let ba_fext = if is_microstrip { (ov / b.risetime_ns) * 0.04 } else { 0.0 };
+        let ba = b.agg * a.vic * (ba_next + ba_fext);
+
+        ab.max(ba) * lorentz * 0.35
+    };
+
     for layer_segs in &segs_by_layer {
         let mut h_segs: Vec<&SegInfo> = layer_segs.iter().filter(|s| s.orient == 0).collect();
         let mut v_segs: Vec<&SegInfo> = layer_segs.iter().filter(|s| s.orient == 1).collect();
@@ -157,7 +193,7 @@ pub fn evaluate_board_si(
             let ax1 = a.x0.max(a.x1);
             for b in h_segs.iter().skip(i + 1) {
                 let dy = (b.y0 - a.y0).abs();
-                if dy > 0.65 {
+                if dy > 0.85 {
                     break;
                 }
                 if a.net == b.net {
@@ -167,8 +203,7 @@ pub fn evaluate_board_si(
                 let bx1 = b.x0.max(b.x1);
                 let ov = ax1.min(bx1) - ax0.max(bx0);
                 if ov > 0.30 {
-                    let s = dy.max(0.18);
-                    crosstalk_energy += (ov / (s * s)) * a.si_w.max(b.si_w) * 0.06;
+                    crosstalk_energy += eval_pair_xtalk(a, b, ov, dy.max(0.15), true);
                 }
             }
         }
@@ -180,7 +215,7 @@ pub fn evaluate_board_si(
             let ay1 = a.y0.max(a.y1);
             for b in v_segs.iter().skip(i + 1) {
                 let dx = (b.x0 - a.x0).abs();
-                if dx > 0.65 {
+                if dx > 0.85 {
                     break;
                 }
                 if a.net == b.net {
@@ -190,10 +225,42 @@ pub fn evaluate_board_si(
                 let by1 = b.y0.max(b.y1);
                 let ov = ay1.min(by1) - ay0.max(by0);
                 if ov > 0.30 {
-                    let s = dx.max(0.18);
-                    crosstalk_energy += (ov / (s * s)) * a.si_w.max(b.si_w) * 0.06;
+                    crosstalk_energy += eval_pair_xtalk(a, b, ov, dx.max(0.15), true);
                 }
             }
+        }
+    }
+
+    // M3-T1 Return-plane split estimator (Hall §6.1): measure P0 trace length crossing foreign
+    // opposite-layer copper cuts within ±0.35 mm corridor.
+    let mut return_plane_split_mm = 0.0f64;
+    for l_idx in 0..2 {
+        let opp_idx = 1 - l_idx;
+        let opp_segs = &segs_by_layer[opp_idx];
+        for p in segs_by_layer[l_idx].iter().filter(|s| s.protect_corridor) {
+            let px0 = p.x0.min(p.x1) - 0.35;
+            let px1 = p.x0.max(p.x1) + 0.35;
+            let py0 = p.y0.min(p.y1) - 0.35;
+            let py1 = p.y0.max(p.y1) + 0.35;
+            let mut split_hit = 0.0f64;
+            for o in opp_segs {
+                if o.net == p.net {
+                    continue;
+                }
+                let ox0 = o.x0.min(o.x1);
+                let ox1 = o.x0.max(o.x1);
+                let oy0 = o.y0.min(o.y1);
+                let oy1 = o.y0.max(o.y1);
+                if ox1 < px0 || ox0 > px1 || oy1 < py0 || oy0 > py1 {
+                    continue;
+                }
+                // Count effective crossing width (~0.45 mm per perpendicular cut, or overlap length if parallel)
+                let dx_ov = (px1.min(ox1) - px0.max(ox0)).max(0.0);
+                let dy_ov = (py1.min(oy1) - py0.max(oy0)).max(0.0);
+                let p_len = (p.x1 - p.x0).hypot(p.y1 - p.y0);
+                split_hit += dx_ov.min(dy_ov).max(0.35).min(p_len);
+            }
+            return_plane_split_mm += split_hit.min((p.x1 - p.x0).hypot(p.y1 - p.y0));
         }
     }
 
@@ -206,11 +273,12 @@ pub fn evaluate_board_si(
         + weighted_via_penalty
         + bend_penalty
         + crosstalk_energy
+        + return_plane_split_mm * 3.5
         + pin_hpwl_mm * 0.06;
 
     // Normalize into an intuitive 0..100 SI score:
     // - Base 100
-    // - Deduct for unrouted rate, conflicts, excess detour, excess bends/conn, and crosstalk density
+    // - Deduct for unrouted rate, conflicts, excess detour, return splits, crosstalk density, excess vias, bends
     let miss_frac = if route_report.total_connections > 0 {
         route_report
             .total_connections
@@ -221,8 +289,9 @@ pub fn evaluate_board_si(
     };
     let conflict_deduct = (route_report.conflict_cells as f64 * 2.5).min(20.0);
     let detour_deduct = ((route_report.avg_detour_ratio - 1.05).max(0.0) * 18.0).min(15.0);
-    let bend_deduct = ((avg_bends_per_conn - 4.0).max(0.0) * 1.4).min(12.0);
-    let xtalk_deduct = (crosstalk_energy / 35.0).min(12.0);
+    let bend_deduct = ((avg_bends_per_conn - 4.5).max(0.0) * 0.9).min(8.0);
+    let xtalk_deduct = (crosstalk_energy / 40.0).min(12.0);
+    let split_deduct = (return_plane_split_mm * 0.45).min(10.0);
     let via_per_conn = if route_report.routed_connections > 0 {
         route_report.total_vias as f64 / route_report.routed_connections as f64
     } else {
@@ -235,6 +304,7 @@ pub fn evaluate_board_si(
         - detour_deduct
         - bend_deduct
         - xtalk_deduct
+        - split_deduct
         - via_deduct)
         .clamp(0.0, 100.0);
 
@@ -247,6 +317,7 @@ pub fn evaluate_board_si(
         total_bends,
         avg_bends_per_conn,
         crosstalk_energy,
+        return_plane_split_mm,
         pin_hpwl_mm,
     }
 }

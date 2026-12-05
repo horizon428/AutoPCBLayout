@@ -269,6 +269,62 @@ impl RoutingGrid {
             }
         }
 
+        // 4. M3-T3 Crystal Under-Body Routing Quarantine (Freescale AN2321 & General PCB Layout Rules):
+        // Block foreign routing & vias underneath every crystal oscillator body while keeping its own pads open!
+        for comp in board.components.values() {
+            let des = comp.designator.to_ascii_uppercase();
+            let val = comp.value.to_ascii_uppercase();
+            let fp = comp.footprint_name.to_ascii_uppercase();
+            let is_crystal =
+                des.starts_with('Y') || val.contains("MHZ") || val.contains("KHZ") || fp.contains("3225");
+            if !is_crystal {
+                continue;
+            }
+            let cbb = autopcb_semantic::component_body_bbox(board, comp);
+            let corners = [
+                comp.origin + Point2::new(cbb.min.x, cbb.min.y).rotate(comp.rotation),
+                comp.origin + Point2::new(cbb.max.x, cbb.min.y).rotate(comp.rotation),
+                comp.origin + Point2::new(cbb.max.x, cbb.max.y).rotate(comp.rotation),
+                comp.origin + Point2::new(cbb.min.x, cbb.max.y).rotate(comp.rotation),
+            ];
+            let mut wx0 = f32::MAX;
+            let mut wy0 = f32::MAX;
+            let mut wx1 = f32::MIN;
+            let mut wy1 = f32::MIN;
+            for c in corners {
+                let x = ((c.x.0 - bbox.min.x.0) as f64 / 1_000_000.0) as f32;
+                let y = ((c.y.0 - bbox.min.y.0) as f64 / 1_000_000.0) as f32;
+                wx0 = wx0.min(x);
+                wy0 = wy0.min(y);
+                wx1 = wx1.max(x);
+                wy1 = wy1.max(y);
+            }
+            // Inset slightly by 0.30 mm so perimeter pads of the crystal escape cleanly, while the core
+            // under-body stays 100% free of foreign traces & vias across all copper layers!
+            let ix0 = wx0 + 0.30;
+            let iy0 = wy0 + 0.30;
+            let ix1 = wx1 - 0.30;
+            let iy1 = wy1 - 0.30;
+            if ix1 <= ix0 || iy1 <= iy0 {
+                continue;
+            }
+            let gx0 = (ix0 / step_mm).floor().max(0.0) as usize;
+            let gy0 = (iy0 / step_mm).floor().max(0.0) as usize;
+            let gx1 = ((ix1 / step_mm).ceil() as usize).min(nx.saturating_sub(1));
+            let gy1 = ((iy1 / step_mm).ceil() as usize).min(ny.saturating_sub(1));
+            for gy in gy0..=gy1 {
+                for gx in gx0..=gx1 {
+                    for l in 0..layers {
+                        let slot = &mut static_owner[(l * ny + gy) * nx + gx];
+                        if *slot == OWNER_FREE {
+                            *slot = OWNER_HARD_BLOCK;
+                        }
+                    }
+                    via_blocked_owner[gy * nx + gx] = OWNER_HARD_BLOCK;
+                }
+            }
+        }
+
         Some(Self {
             nx,
             ny,

@@ -10,17 +10,29 @@
 //!    above `min_trace_width_nm >= 132 µm > 127 µm`).
 
 use autopcb_geom::{Nm, PadShape, Point2, Segment2};
-use autopcb_ir::{CanonicalBoard, NetId, TrackGeometry, TrackId, ViaId};
+use autopcb_ir::{CanonicalBoard, NetId, Track, TrackGeometry, TrackId, ViaId};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
 /// Telemetry returned by `legalize_routed_copper`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CopperLegalizeReport {
+    pub duplicates_removed: usize,
     pub vertices_nudged: usize,
+    #[serde(default)]
+    pub segments_bowed: usize,
     pub vias_nudged: usize,
     pub segments_trimmed: usize,
+    pub same_layer_crossings: usize,
     pub remaining_pinches: usize,
+}
+
+#[derive(Copy, Clone)]
+struct DrillObs {
+    cx: f64,
+    cy: f64,
+    radius_mm: f64,
+    net: Option<NetId>,
 }
 
 #[derive(Copy, Clone)]
@@ -117,16 +129,55 @@ pub fn legalize_routed_copper(
     min_clearance_um: i64,
     min_trace_width_um: i64,
 ) -> CopperLegalizeReport {
-    let target_clear_mm = (min_clearance_um + 8) as f64 / 1000.0; // e.g., 0.135 mm (> 0.127 mm!)
-    let min_width_nm = Nm::from_um(min_trace_width_um.max(130));
+    let target_clear_mm = (min_clearance_um + 12) as f64 / 1000.0; // e.g., 0.139 mm (comfortably > 0.127 mm!)
+    let min_width_nm = Nm::from_um(min_trace_width_um.max(129));
     let mut report = CopperLegalizeReport::default();
 
-    // 1. Collect all fixed pad obstacles & pinned pad center coordinates
+    // 0. Deduplicate identical overlapping same-net line segments (from Steiner trunk sharing)
+    type SegDedupKey = (Option<NetId>, u8, i64, i64, i64, i64);
+    let mut seen_segs: HashMap<SegDedupKey, TrackId> = HashMap::new();
+    let mut dup_ids: Vec<TrackId> = Vec::new();
+    for (tid, tr) in &board.tracks {
+        if let TrackGeometry::Line(seg) = tr.geometry {
+            let (p0, p1) = if (seg.p0.x.0, seg.p0.y.0) <= (seg.p1.x.0, seg.p1.y.0) {
+                (seg.p0, seg.p1)
+            } else {
+                (seg.p1, seg.p0)
+            };
+            let key = (tr.net, tr.layer, p0.x.0, p0.y.0, p1.x.0, p1.y.0);
+            if let Some(&prev_id) = seen_segs.get(&key) {
+                // Keep the wider segment if two identical same-net segments overlap
+                if tr.width > board.tracks[prev_id].width {
+                    dup_ids.push(prev_id);
+                    seen_segs.insert(key, tid);
+                } else {
+                    dup_ids.push(tid);
+                }
+            } else {
+                seen_segs.insert(key, tid);
+            }
+        }
+    }
+    for did in dup_ids {
+        board.tracks.remove(did);
+        report.duplicates_removed += 1;
+    }
+
+    // 1. Collect all fixed pad obstacles, drill-hole obstacles, & pinned pad center coordinates
     let mut pad_obs: Vec<PadObs> = Vec::with_capacity(board.pads.len());
+    let mut drill_obs: Vec<DrillObs> = Vec::new();
     let mut pinned_pts: HashSet<(i64, i64)> = HashSet::with_capacity(board.pads.len());
     for pad in board.pads.values() {
         pinned_pts.insert((pad.position.x.0, pad.position.y.0));
         let [cx, cy] = pad.position.to_mm();
+        if let Some(drill) = pad.drill {
+            drill_obs.push(DrillObs {
+                cx,
+                cy,
+                radius_mm: drill.diameter.to_mm_f64() * 0.5,
+                net: pad.net,
+            });
+        }
         let rad = (pad.rotation.0 as f64 / 1_000_000.0).to_radians();
         let (sin_r, cos_r) = rad.sin_cos();
         let (hx, hy, is_circle) = match &pad.shape {
@@ -157,13 +208,17 @@ pub fn legalize_routed_copper(
         });
     }
 
-    // Track IDs snapshot
-    let track_ids: Vec<TrackId> = board.tracks.keys().collect();
+    let target_hole_clear_mm = 0.264f64; // Comfortably > 0.254 mm (10 mil) JLCPCB hole-to-copper rule
     let via_ids: Vec<ViaId> = board.vias.keys().collect();
 
-    // 4 relaxation passes: nudge free vertices/vias first, then trim pinched widths if immobile!
-    for pass in 0..4 {
-        let allow_trim = pass >= 2;
+    // 8 Continuous Elastic Relaxation Passes:
+    // - Nudge free vertices & vias first
+    // - Midpoint elastic bowing around interior pad/track/drill pinches (rubber-band!)
+    // - Precision width trim only as last resort (>= min_width_nm > 127 um)
+    for pass in 0..8 {
+        let allow_bow = pass >= 1;
+        let allow_trim = pass >= 4;
+        let track_ids: Vec<TrackId> = board.tracks.keys().collect();
 
         // Pass A: Track-to-Pad clearance legalization
         for &tid in &track_ids {
@@ -184,6 +239,7 @@ pub fn legalize_routed_copper(
 
             let mut worst_gap = target_clear_mm;
             let mut worst_norm = (0.0f64, 0.0f64);
+            let mut worst_obs_xy = (0.0f64, 0.0f64);
             for p in &pad_obs {
                 if (p.layer_mask & lbit) == 0 || (p.net.is_some() && p.net == tr.net) {
                     continue;
@@ -201,12 +257,13 @@ pub fn legalize_routed_copper(
                 if gap < worst_gap {
                     worst_gap = gap;
                     worst_norm = (nx, ny);
+                    worst_obs_xy = (p.cx, p.cy);
                 }
             }
 
             if worst_gap < target_clear_mm {
                 let deficit = target_clear_mm - worst_gap;
-                let step = (deficit + 0.006).min(0.075);
+                let step = (deficit + 0.008).min(0.095);
                 let dx_nm = Nm::from_mm_f64(worst_norm.0 * step).0;
                 let dy_nm = Nm::from_mm_f64(worst_norm.1 * step).0;
 
@@ -246,9 +303,27 @@ pub fn legalize_routed_copper(
                         nudged = true;
                     }
                 }
+                // Elastic midpoint rubber-band bow when endpoints are pinned or blocked!
+                if !nudged
+                    && allow_bow
+                    && try_bow_segment_midpoint(
+                        board,
+                        &pad_obs,
+                        tid,
+                        worst_obs_xy.0,
+                        worst_obs_xy.1,
+                        worst_norm.0,
+                        worst_norm.1,
+                        (deficit + 0.014).min(0.11),
+                        target_clear_mm,
+                    )
+                {
+                    report.segments_bowed += 1;
+                    nudged = true;
+                }
                 if !nudged && allow_trim {
                     if let Some(t_mut) = board.tracks.get_mut(tid) {
-                        let trim_nm = Nm::from_mm_f64(deficit * 2.0 + 0.006).0;
+                        let trim_nm = Nm::from_mm_f64(deficit * 2.0 + 0.008).0;
                         let new_w = Nm((t_mut.width.0 - trim_nm).max(min_width_nm.0));
                         if new_w < t_mut.width {
                             t_mut.width = new_w;
@@ -355,22 +430,62 @@ pub fn legalize_routed_copper(
                         }
                     }
 
+                    if !resolved && allow_bow {
+                        let mx_b = 0.5 * (bx0 + bx1);
+                        let my_b = 0.5 * (by0 + by1);
+                        if try_bow_segment_midpoint(
+                            board,
+                            &pad_obs,
+                            tid_a,
+                            mx_b,
+                            my_b,
+                            nx,
+                            ny,
+                            (deficit * 0.8 + 0.012).min(0.095),
+                            target_clear_mm,
+                        ) {
+                            report.segments_bowed += 1;
+                            resolved = true;
+                        } else {
+                            let mx_a = 0.5 * (ax0 + ax1);
+                            let my_a = 0.5 * (ay0 + ay1);
+                            if try_bow_segment_midpoint(
+                                board,
+                                &pad_obs,
+                                tid_b,
+                                mx_a,
+                                my_a,
+                                -nx,
+                                -ny,
+                                (deficit * 0.8 + 0.012).min(0.095),
+                                target_clear_mm,
+                            ) {
+                                report.segments_bowed += 1;
+                                resolved = true;
+                            }
+                        }
+                    }
+
                     if !resolved && allow_trim {
-                        let trim_nm = Nm::from_mm_f64(deficit * 2.0 + 0.006).0;
-                        // Trim the wider track first (or split equally if equal width)
-                        if ta.width >= tb.width {
-                            if let Some(tm) = board.tracks.get_mut(tid_a) {
-                                let nw = Nm((tm.width.0 - trim_nm).max(min_width_nm.0));
-                                if nw < tm.width {
-                                    tm.width = nw;
+                        let mut rem_trim_nm = Nm::from_mm_f64(deficit * 2.0 + 0.006).0;
+                        // Trim the wider track first; if it hits `min_width_nm` floor, trim the other track too!
+                        let order = if ta.width >= tb.width {
+                            [tid_a, tid_b]
+                        } else {
+                            [tid_b, tid_a]
+                        };
+                        for trim_tid in order {
+                            if rem_trim_nm <= 0 {
+                                break;
+                            }
+                            if let Some(tm) = board.tracks.get_mut(trim_tid) {
+                                let avail = (tm.width.0 - min_width_nm.0).max(0);
+                                let take = rem_trim_nm.min(avail);
+                                if take > 0 {
+                                    tm.width = Nm(tm.width.0 - take);
+                                    rem_trim_nm -= take;
                                     report.segments_trimmed += 1;
                                 }
-                            }
-                        } else if let Some(tm) = board.tracks.get_mut(tid_b) {
-                            let nw = Nm((tm.width.0 - trim_nm).max(min_width_nm.0));
-                            if nw < tm.width {
-                                tm.width = nw;
-                                report.segments_trimmed += 1;
                             }
                         }
                     }
@@ -440,11 +555,125 @@ pub fn legalize_routed_copper(
                 }
             }
         }
+
+        // Pass D: Track-to-Drill hole-to-copper elastic legalization (>= 0.264 mm > 0.254 mm JLCPCB!)
+        let cur_tracks_d: Vec<TrackId> = board.tracks.keys().collect();
+        for tid in cur_tracks_d {
+            let Some(tr) = board.tracks.get(tid).cloned() else {
+                continue;
+            };
+            let TrackGeometry::Line(seg) = tr.geometry else {
+                continue;
+            };
+            let [ax, ay] = seg.p0.to_mm();
+            let [bx, by] = seg.p1.to_mm();
+            let hw = tr.width.to_mm_f64() * 0.5;
+            let mut worst_gap = target_hole_clear_mm;
+            let mut worst_norm = (0.0f64, 0.0f64);
+            let mut worst_dxy = (0.0f64, 0.0f64);
+            for d in &drill_obs {
+                if d.net.is_some() && d.net == tr.net {
+                    continue;
+                }
+                let bound = d.radius_mm + hw + target_hole_clear_mm + 0.1;
+                if d.cx + bound < ax.min(bx)
+                    || d.cx - bound > ax.max(bx)
+                    || d.cy + bound < ay.min(by)
+                    || d.cy - bound > ay.max(by)
+                {
+                    continue;
+                }
+                let (dist, nx, ny) = point_to_seg_dist_and_normal_mm(d.cx, d.cy, ax, ay, bx, by);
+                let gap = dist - d.radius_mm - hw;
+                if gap < worst_gap {
+                    worst_gap = gap;
+                    // Normal points from segment -> drill, so push segment along (-nx, -ny)
+                    worst_norm = (-nx, -ny);
+                    worst_dxy = (d.cx, d.cy);
+                }
+            }
+            if worst_gap < target_hole_clear_mm {
+                let deficit = target_hole_clear_mm - worst_gap;
+                let step = (deficit + 0.010).min(0.11);
+                let dx_nm = Nm::from_mm_f64(worst_norm.0 * step).0;
+                let dy_nm = Nm::from_mm_f64(worst_norm.1 * step).0;
+                let mut nudged = false;
+                if dx_nm != 0 || dy_nm != 0 {
+                    for pt in [seg.p0, seg.p1] {
+                        if !pinned_pts.contains(&(pt.x.0, pt.y.0))
+                            && try_nudge_vertex(
+                                board,
+                                &pad_obs,
+                                tr.net,
+                                tr.layer,
+                                pt,
+                                dx_nm,
+                                dy_nm,
+                                target_clear_mm,
+                            )
+                        {
+                            report.vertices_nudged += 1;
+                            nudged = true;
+                        }
+                    }
+                }
+                if !nudged
+                    && allow_bow
+                    && try_bow_segment_midpoint(
+                        board,
+                        &pad_obs,
+                        tid,
+                        worst_dxy.0,
+                        worst_dxy.1,
+                        worst_norm.0,
+                        worst_norm.1,
+                        (deficit + 0.014).min(0.12),
+                        target_clear_mm,
+                    )
+                {
+                    report.segments_bowed += 1;
+                }
+            }
+        }
+
+        // Pass E: Via-to-Pad & Via-to-Drill clearance legalization
+        for &vid in &via_ids {
+            let Some(v) = board.vias.get(vid).cloned() else {
+                continue;
+            };
+            let [vx, vy] = v.position.to_mm();
+            let vr = v.outer_diameter.to_mm_f64() * 0.5;
+            let vdr = v.drill_diameter.to_mm_f64() * 0.5;
+            let mut worst_deficit = 0.0f64;
+            let mut push_norm = (0.0f64, 0.0f64);
+            for p in &pad_obs {
+                if p.net.is_some() && p.net == v.net {
+                    continue;
+                }
+                let (d_pad, nx, ny) = p.dist_to_point_mm(vx, vy);
+                let def_cu = target_clear_mm - (d_pad - vr);
+                let def_hole = target_hole_clear_mm - (d_pad - vdr);
+                let def = def_cu.max(def_hole);
+                if def > worst_deficit {
+                    worst_deficit = def;
+                    push_norm = (nx, ny);
+                }
+            }
+            if worst_deficit > 0.001 {
+                let step = (worst_deficit + 0.010).min(0.11);
+                let dx_nm = Nm::from_mm_f64(push_norm.0 * step).0;
+                let dy_nm = Nm::from_mm_f64(push_norm.1 * step).0;
+                if try_nudge_via(board, &pad_obs, vid, dx_nm, dy_nm, target_clear_mm) {
+                    report.vias_nudged += 1;
+                }
+            }
+        }
     }
 
     // Final count of any remaining copper pinches (< min_clearance_um)
     let strict_clear_mm = min_clearance_um as f64 / 1000.0;
-    for &tid in &track_ids {
+    let final_track_ids: Vec<TrackId> = board.tracks.keys().collect();
+    for &tid in &final_track_ids {
         let Some(tr) = board.tracks.get(tid) else {
             continue;
         };
@@ -470,6 +699,28 @@ pub fn legalize_routed_copper(
             if p.dist_to_seg_mm(ax, ay, bx, by).0 - hw < strict_clear_mm {
                 report.remaining_pinches += 1;
                 break;
+            }
+        }
+    }
+
+    // Exact 1 nm Zero-Crossing Audit across ALL same-layer different-net track pairs!
+    let mut audit_by_layer: HashMap<u8, Vec<(Option<NetId>, Segment2)>> = HashMap::new();
+    for tr in board.tracks.values() {
+        if let TrackGeometry::Line(seg) = tr.geometry {
+            audit_by_layer.entry(tr.layer).or_default().push((tr.net, seg));
+        }
+    }
+    for segs in audit_by_layer.values() {
+        for i in 0..segs.len() {
+            let (na, sa) = segs[i];
+            let ba = sa.bbox();
+            for &(nb, sb) in segs.iter().skip(i + 1) {
+                if na.is_some() && na == nb {
+                    continue;
+                }
+                if ba.intersects(sb.bbox()) && autopcb_geom::segments_intersect(sa, sb) {
+                    report.same_layer_crossings += 1;
+                }
             }
         }
     }
@@ -552,6 +803,69 @@ fn try_nudge_vertex(
     }
 }
 
+/// Elastic Rubber-Band Midpoint Bowing: splits a pinched interior segment `[p0, p1]` at the closest
+/// point to obstacle `(obs_x, obs_y)` and displaces that new hinge vertex along `(nx, ny)` by `step_mm`
+/// ONLY if minimum clearance strictly improves and ZERO same-layer crossings are introduced!
+#[allow(clippy::too_many_arguments)]
+fn try_bow_segment_midpoint(
+    board: &mut CanonicalBoard,
+    pad_obs: &[PadObs],
+    tid: TrackId,
+    obs_x: f64,
+    obs_y: f64,
+    nx: f64,
+    ny: f64,
+    step_mm: f64,
+    target_clear_mm: f64,
+) -> bool {
+    let Some(tr) = board.tracks.get(tid).cloned() else {
+        return false;
+    };
+    let TrackGeometry::Line(seg) = tr.geometry else {
+        return false;
+    };
+    let [ax, ay] = seg.p0.to_mm();
+    let [bx, by] = seg.p1.to_mm();
+    let abx = bx - ax;
+    let aby = by - ay;
+    let len = abx.hypot(aby);
+    if len < 0.45 || step_mm < 0.004 {
+        return false;
+    }
+    let t_hit = (((obs_x - ax) * abx + (obs_y - ay) * aby) / (len * len)).clamp(0.22, 0.78);
+    let mid_x = ax + abx * t_hit + nx * step_mm;
+    let mid_y = ay + aby * t_hit + ny * step_mm;
+    let mid_pt = Point2::from_mm(mid_x, mid_y);
+
+    let before_min = min_gap_for_tracks(board, pad_obs, &[(tid, true, true)], target_clear_mm + 0.05);
+
+    // Mutate `tid` in-place to `[p0, mid]` (preserving SlotMap key `tid` on rollback!)
+    // and insert `[mid, p1]` as `id2`.
+    if let Some(t_mut) = board.tracks.get_mut(tid) {
+        t_mut.geometry = TrackGeometry::Line(Segment2::new(seg.p0, mid_pt));
+    }
+    let id2 = board.tracks.insert(Track {
+        net: tr.net,
+        layer: tr.layer,
+        width: tr.width,
+        geometry: TrackGeometry::Line(Segment2::new(mid_pt, seg.p1)),
+        vendor_uuid: None,
+    });
+
+    let affected = [(tid, true, true), (id2, true, true)];
+    let after_min = min_gap_for_tracks(board, pad_obs, &affected, target_clear_mm + 0.05);
+    if after_min > before_min + 0.002 {
+        true
+    } else {
+        // Atomic rollback preserving original `tid`!
+        board.tracks.remove(id2);
+        if let Some(t_mut) = board.tracks.get_mut(tid) {
+            *t_mut = tr;
+        }
+        false
+    }
+}
+
 /// Atomically nudges via `vid` and ALL same-net track endpoints anchored at `via.position` across all layers.
 fn try_nudge_via(
     board: &mut CanonicalBoard,
@@ -602,7 +916,19 @@ fn try_nudge_via(
         }
     }
 
-    let before_gap = via_min_track_gap(board, vid, old_pt, vr, v.net);
+    let via_min_pad_gap = |pt: Point2| -> f64 {
+        let [px, py] = pt.to_mm();
+        let mut best = f64::MAX;
+        for p in pad_obs {
+            if p.net.is_some() && p.net == v.net {
+                continue;
+            }
+            best = best.min(p.dist_to_point_mm(px, py).0 - vr);
+        }
+        best
+    };
+
+    let before_gap = via_min_track_gap(board, vid, old_pt, vr, v.net).min(via_min_pad_gap(old_pt));
     if let Some(vm) = board.vias.get_mut(vid) {
         vm.position = new_pt;
     }
@@ -618,7 +944,7 @@ fn try_nudge_via(
             }
         }
     }
-    let after_gap = via_min_track_gap(board, vid, new_pt, vr, v.net);
+    let after_gap = via_min_track_gap(board, vid, new_pt, vr, v.net).min(via_min_pad_gap(new_pt));
     let tracks_ok = affected.is_empty()
         || min_gap_for_tracks(board, pad_obs, &affected, target_clear_mm) >= before_gap.min(target_clear_mm);
 

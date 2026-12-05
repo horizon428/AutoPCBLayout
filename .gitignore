@@ -16,6 +16,7 @@ Thumbs.db
 
 # Private commercial hardware designs & reference PDFs (never push to public repo!)
 /PCB/
+/Book/
 AIPCBLayoutTool.pdf
 *.PcbDoc
 *.SchDoc

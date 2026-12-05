@@ -2,12 +2,14 @@
 //! quasi-static 50-Ohm CPWG & return-path split-plane analysis, and 5-axis scoring.
 
 pub mod intent_bridge;
+pub mod pdn_emc;
 pub mod scoring;
 pub mod si_rf;
 
 use autopcb_compute::{BackendKind, ComputeError, ComputeRouter, ThermalIrDropResult};
 use autopcb_ir::{CanonicalBoard, FabProfile, ReviewReport};
 use intent_bridge::build_verification_inputs;
+use pdn_emc::analyze_pdn_and_emc;
 use scoring::synthesize_review_report;
 use si_rf::analyze_si_rf_and_return_path;
 
@@ -66,6 +68,9 @@ pub fn verify_board(
     // 3. Quasi-static SI / RF CPWG & return-path split-plane analysis
     let si_findings = analyze_si_rf_and_return_path(board);
 
+    // 3b. M3-T3 Frequency-Domain PDN Impedance & Board-Level EMC Cavity / Switching-Loop Analysis
+    let pdn_emc_report = analyze_pdn_and_emc(board);
+
     // 4. Synthesize 5-axis ReviewReport with Chinese risk explanations & suggested actions
     let report = synthesize_review_report(
         board,
@@ -74,6 +79,7 @@ pub fn verify_board(
         &drc_violations,
         thermal_result.as_ref(),
         &si_findings,
+        Some(&pdn_emc_report.summary),
         options.include_overlay_paths,
     );
 

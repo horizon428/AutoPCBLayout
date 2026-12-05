@@ -1,9 +1,16 @@
 //! Deterministic circuit semantic analysis: classifies component roles, clusters functional
-//! sub-circuits, and derives implicit placement constraints (edge anchors, affinity pairs,
-//! EMC/thermal repulsion, and dual-side eligibility) directly from `CanonicalBoard`.
+//! sub-circuits, compiles pre-layout high-speed physics constraints, and derives implicit
+//! placement/routing rules directly from `CanonicalBoard`.
+
+pub mod physics;
 
 use autopcb_geom::{BBox2, Nm, Point2};
 use autopcb_ir::{CanonicalBoard, Component, ComponentId, NetId};
+pub use physics::{
+    compile_board_physics, compile_stackup_physics, johnson_eq623_max_neckdown_mm, microstrip_z0,
+    solve_width_for_z0, stripline_z0, CompiledPhysicsPack, LayerPhysics, NetPhysicsProfile,
+    PerformanceRegion, StackupRegime,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -175,6 +182,8 @@ pub struct SemanticAnalysis {
     pub hub_component: Option<ComponentId>,
     pub blocks: Vec<FunctionalBlock>,
     pub net_rules: HashMap<NetId, NetClassRule>,
+    /// M3-T1 Pre-Layout Analytical Physics Constraint Pack (Hall Ch. 9 + Johnson Ch. 3/5/6/12).
+    pub physics: CompiledPhysicsPack,
     pub affinities: Vec<AffinityConstraint>,
     pub repulsions: Vec<RepulsionConstraint>,
     pub global_gnd_nets: HashSet<NetId>,
@@ -685,6 +694,136 @@ pub fn analyze_board(board: &CanonicalBoard) -> SemanticAnalysis {
         }
     }
 
+    // 4d-bis. M3-T3 DC-DC Switching Loop Tight-Coupling (Hall §10.1 DM loop area minimization + AN2321):
+    // Weld PowerIc <-> Power Inductor <-> SW catch diode / local bypass caps into a compact low-di/dt cluster!
+    for &l_id in &ordered_ids {
+        if components[&l_id].role != ComponentRole::Inductor {
+            continue;
+        }
+        let l_comp = &board.components[l_id];
+        let l_fp = l_comp.footprint_name.to_ascii_uppercase();
+        let l_val = l_comp.value.to_ascii_uppercase();
+        // Exclude tiny 0201/0402 RF matching inductors (nH range) — only tighten true power inductors!
+        if l_fp.contains("0402") || l_fp.contains("0201") || l_val.contains("NH") {
+            continue;
+        }
+        let Some(l_nets) = comp_nets.get(&l_id) else {
+            continue;
+        };
+        let mut loop_peers: Vec<ComponentId> = Vec::new();
+        for &nid in l_nets {
+            if global_gnd_nets.contains(&nid) {
+                continue;
+            }
+            if let Some(cids) = net_comps.get(&nid) {
+                if cids.len() > 6 {
+                    continue;
+                }
+                for &peer in cids {
+                    if peer == l_id || loop_peers.contains(&peer) {
+                        continue;
+                    }
+                    let role = components[&peer].role;
+                    let p_des = board.components[peer].designator.to_ascii_uppercase();
+                    let p_fp = board.components[peer].footprint_name.to_ascii_uppercase();
+                    let is_catch_diode = p_des.starts_with('D')
+                        && !p_des.starts_with("DS")
+                        && !p_fp.contains("LED");
+                    if matches!(
+                        role,
+                        ComponentRole::PowerIc
+                            | ComponentRole::DecouplingCap
+                            | ComponentRole::BulkCap
+                    ) || is_catch_diode
+                    {
+                        loop_peers.push(peer);
+                    }
+                }
+            }
+        }
+        for &peer in &loop_peers {
+            let w = if components[&peer].role == ComponentRole::PowerIc {
+                14.0
+            } else {
+                10.0
+            };
+            affinities.push(AffinityConstraint {
+                comp_a: l_id,
+                comp_b: peer,
+                weight: w,
+                reason: "dcdc_switching_loop",
+            });
+        }
+        // Close the triangle: PowerIc <-> SW catch diode / local bypass caps
+        for i in 0..loop_peers.len() {
+            for j in (i + 1)..loop_peers.len() {
+                if components[&loop_peers[i]].role == ComponentRole::PowerIc
+                    || components[&loop_peers[j]].role == ComponentRole::PowerIc
+                {
+                    affinities.push(AffinityConstraint {
+                        comp_a: loop_peers[i],
+                        comp_b: loop_peers[j],
+                        weight: 8.0,
+                        reason: "dcdc_switching_loop",
+                    });
+                }
+            }
+        }
+    }
+
+    // 4d-ter. M3-T3 ESD / TVS Connector-Entry Welding (Freescale AN2321: Connector -> TVS -> IC):
+    // Keep genuine TVS/ESD protection arrays immediately adjacent to external I/O connector pads!
+    for &cid in &ordered_ids {
+        let comp = &board.components[cid];
+        let des = comp.designator.to_ascii_uppercase();
+        let val = comp.value.to_ascii_uppercase();
+        let is_esd_diode = des.starts_with("TVS")
+            || des.starts_with("ESD")
+            || val.contains("TVS")
+            || val.contains("ESD")
+            || val.contains("PESD")
+            || val.contains("USBLC")
+            || val.contains("SMF")
+            || val.contains("SR05")
+            || val.contains("SRV05")
+            || val.contains("PRTR")
+            || val.contains("TPD")
+            || val.contains("RCLAMP")
+            || val.contains("LESD");
+        if !is_esd_diode {
+            continue;
+        }
+        let Some(d_nets) = comp_nets.get(&cid) else {
+            continue;
+        };
+        for &nid in d_nets {
+            if global_gnd_nets.contains(&nid) {
+                continue;
+            }
+            if let Some(cids) = net_comps.get(&nid) {
+                if cids.len() > 6 {
+                    continue;
+                }
+                for &peer in cids {
+                    if peer == cid {
+                        continue;
+                    }
+                    if matches!(
+                        components[&peer].role,
+                        ComponentRole::EdgeConnector | ComponentRole::SimCard | ComponentRole::RfJack
+                    ) {
+                        affinities.push(AffinityConstraint {
+                            comp_a: cid,
+                            comp_b: peer,
+                            weight: 14.0,
+                            reason: "esd_connector_entry",
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     // 4e. Schematic spatial locality affinities (from `.epro2` SCH_PAGE / `.kicad_sch` coordinates!)
     let mut sch_pts: HashMap<ComponentId, (f64, f64)> = HashMap::new();
     let mut sch_min_x = f64::MAX;
@@ -812,7 +951,18 @@ pub fn analyze_board(board: &CanonicalBoard) -> SemanticAnalysis {
         });
 
     // 6. Derive physics-driven per-net PriorityTier & multi-width routing rules (P0..P3)
-    let net_rules = classify_net_rules(board, &components, &net_comps, &global_gnd_nets, &power_nets);
+    let mut net_rules =
+        classify_net_rules(board, &components, &net_comps, &global_gnd_nets, &power_nets);
+
+    // 7. Compile M3-T1 Pre-Layout Analytical Physics Constraint Pack (Hall Ch. 9 + Johnson Ch. 3/5/6/12)
+    let physics = compile_board_physics(
+        board,
+        &components,
+        &net_comps,
+        &mut net_rules,
+        &global_gnd_nets,
+        &power_nets,
+    );
 
     let board_area_mm2 = board
         .board_bbox()
@@ -828,6 +978,7 @@ pub fn analyze_board(board: &CanonicalBoard) -> SemanticAnalysis {
         hub_component,
         blocks,
         net_rules,
+        physics,
         affinities,
         repulsions,
         global_gnd_nets,

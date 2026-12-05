@@ -45,8 +45,8 @@ pub struct PlaceConfig {
 impl Default for PlaceConfig {
     fn default() -> Self {
         Self {
-            population_count: 64,
-            iterations: 180,
+            population_count: 96,
+            iterations: 260,
             edge_margin_mm: 0.6,
             component_gap_mm: 0.35,
             allow_dual_side: None,

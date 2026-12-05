@@ -262,6 +262,12 @@ fn dispatch_tool(name: &str, args: &Value, compact: bool) -> Result<(Value, usiz
                 .map(|b| format!("{}({}pcs,{:.0}mm2)", b.name, b.members.len(), b.total_area_mm2))
                 .collect();
             let legacy_equiv = board.components.len() + board.nets.len() + 20;
+            let protected_corridor_nets = sem
+                .physics
+                .net_profiles
+                .values()
+                .filter(|p| p.protect_return_corridor)
+                .count();
             Ok((
                 json!({
                     "title": board.metadata.title,
@@ -273,6 +279,13 @@ fn dispatch_tool(name: &str, args: &Value, compact: bool) -> Result<(Value, usiz
                     "top_blocks": top_blocks,
                     "p0_critical_nets": p0_nets,
                     "p1_power_nets": p1_nets,
+                    "physics_compiler": {
+                        "stackup_regime": sem.physics.regime_or_default(),
+                        "ref_dielectric_h_mm": (sem.physics.ref_dielectric_h_mm * 1000.0).round() / 1000.0,
+                        "protected_corridor_nets": protected_corridor_nets,
+                        "cable_exit_emi_firewall_nets": sem.physics.cable_exit_nets.len(),
+                        "via_stub_res_ghz": (sem.physics.full_board_via_stub_res_ghz * 100.0).round() / 100.0,
+                    },
                     "recommend_dual_side": sem.recommend_dual_side,
                     "single_side_util_pct": (sem.single_side_utilization * 1000.0).round() / 10.0,
                 }),
@@ -578,6 +591,7 @@ fn summarize_verify_compact(report: &ReviewReport) -> Value {
         "fab_gate_passed": report.fab_gate_passed,
         "overall_score": report.overall_score,
         "scores": report.dimension_scores,
+        "pdn_emc": report.physics_summary.pdn_emc,
         "total_risks": report.risk_items.len(),
         "by_category": grouped,
         "top_samples": top_samples,

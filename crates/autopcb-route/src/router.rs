@@ -1,8 +1,14 @@
 //! PathFinder Negotiated Congestion 8-direction 45° A* Multi-Pin Router,
 //! Collinear Segment Simplifier, Dual-Side GND Pour & Return-Path Stitching Vias.
 
+use crate::diff_meander::{
+    detect_differential_pairs, diff_companion_step_cost, match_differential_pairs_in_place,
+};
+use crate::em_fields::EmFieldGrid;
 use crate::grid::{GridPt, RoutingGrid, OWNER_FREE, OWNER_HARD_BLOCK};
 use crate::legalize_copper::legalize_routed_copper;
+use crate::post_emc::harden_post_route_emc_and_silkscreen;
+use crate::topology::{synthesize_net_topology, SignalTopologyKind};
 use autopcb_geom::{Nm, Point2, PolygonWithHoles, Segment2};
 use autopcb_ir::{
     CanonicalBoard, CopperZone, KeepoutKind, NetId, PadId, ThermalReliefSpec, Track,
@@ -34,7 +40,7 @@ impl Default for RouteConfig {
     fn default() -> Self {
         Self {
             grid_step_mm: 0.20,
-            max_pathfinder_iters: 18,
+            max_pathfinder_iters: 24,
             signal_width_um: 150, // P3 general signals & fine-pitch QFN escape stubs
             power_width_um: 350,  // P1 logic power rails (+3.3V / NB1.8V / +1.1V); high-current trunks use 500um
             rf_width_um: 500,     // P0 RF 50-Ohm feed & high-current power trunks
@@ -43,7 +49,7 @@ impl Default for RouteConfig {
             add_gnd_pour_and_stitching: true,
             enable_shove_and_gloss: true,
             legalize_copper_drc: true,
-            max_astar_expansions: 32_000,
+            max_astar_expansions: 56_000,
         }
     }
 }
@@ -99,6 +105,8 @@ pub struct RouteReport {
     pub total_wire_length_mm: f64,
     pub total_vias: usize,
     pub gnd_stitching_vias: usize,
+    #[serde(default)]
+    pub companion_return_vias: usize,
     pub gnd_pour_zones: usize,
     pub avg_detour_ratio: f64,
     pub pathfinder_iters: u32,
@@ -112,7 +120,27 @@ pub struct RouteReport {
     #[serde(default)]
     pub copper_legalized_nudges: usize,
     #[serde(default)]
+    pub copper_legalized_bows: usize,
+    #[serde(default)]
     pub copper_legalized_trims: usize,
+    #[serde(default)]
+    pub same_layer_crossings: usize,
+    #[serde(default)]
+    pub fly_by_nets: usize,
+    #[serde(default)]
+    pub balanced_tree_nets: usize,
+    #[serde(default)]
+    pub diff_pairs_matched: usize,
+    #[serde(default)]
+    pub diff_meanders_inserted: usize,
+    #[serde(default)]
+    pub diff_max_skew_mm: f64,
+    #[serde(default)]
+    pub dead_copper_removed: usize,
+    #[serde(default)]
+    pub silkscreen_relocated: usize,
+    #[serde(default)]
+    pub silkscreen_clipped: usize,
     #[serde(default)]
     pub width_tier_stats: Vec<WidthTierStat>,
     #[serde(default)]
@@ -132,6 +160,10 @@ struct RoutedNet {
     is_rf_top_only: bool,
     /// Soft top-only preference (high via penalty) for Crystal/Clock nets.
     prefer_top_layer: bool,
+    /// M3-T1 physics parameters from Pre-Layout Analytical Physics Compiler.
+    protect_corridor: bool,
+    aggressor_strength: f32,
+    victim_sensitivity: f32,
     pad_ids: Vec<PadId>,
     entries: Vec<GridPt>,
     /// MST connection pairs `(i, j)` indexing `entries` / `pad_ids`.
@@ -142,10 +174,20 @@ struct RoutedNet {
     pair_necked: Vec<bool>,
     /// Exact `(cell_idx, half_width_um)` pairs marked in `grid.dyn_occ` by this net.
     claimed_cells: Vec<(usize, u16)>,
+    /// Exact core cells currently stamped into `EmFieldGrid` (guarantees balanced unclaim).
+    em_core_cells: Vec<usize>,
     /// Core cells belonging strictly to this net's routed paths (used for 0-cost Steiner sharing).
     core_cells: HashSet<usize>,
     /// Via locations `(gx, gy)` used by this net.
     vias: Vec<(u16, u16)>,
+}
+
+/// Compact per-net electromagnetic & priority parameters passed into A*.
+#[derive(Copy, Clone, Debug)]
+struct AstarEmParams {
+    protect_corridor: bool,
+    aggressor_strength: f32,
+    victim_sensitivity: f32,
 }
 
 #[derive(Copy, Clone)]
@@ -187,6 +229,7 @@ pub fn route_board_in_place(
     board.zones.retain(|_, z| !z.vendor_uuid.as_deref().is_some_and(|u| u.starts_with("autopcb_gnd_")));
 
     let mut grid = RoutingGrid::build(board, config.grid_step_mm)?;
+    let mut em_fields = EmFieldGrid::build(board, semantics, &grid);
 
     // 1. Collect all non-GND multi-pin nets (GND is handled via Dual-Side Copper Pour + Stitching Vias!)
     let mut net_pads: HashMap<NetId, Vec<PadId>> = HashMap::new();
@@ -198,11 +241,17 @@ pub fn route_board_in_place(
         }
     }
 
-    // Detect RF 50-Ohm feed nets & diff pair nets for priority ordering
+    // Detect RF 50-Ohm feed nets & differential pairs (intent + canonical naming!)
+    let diff_pairs = detect_differential_pairs(board, semantics, config.grid_step_mm);
     let mut diff_net_names = HashSet::new();
-    for dp in &board.intent.diff_pairs {
-        diff_net_names.insert(dp.pos_net.to_ascii_uppercase());
-        diff_net_names.insert(dp.neg_net.to_ascii_uppercase());
+    let mut diff_net_ids = HashSet::new();
+    let mut diff_companion_map: HashMap<NetId, (NetId, f32)> = HashMap::new();
+    for dp in &diff_pairs {
+        diff_net_ids.insert(dp.pos_net);
+        diff_net_ids.insert(dp.neg_net);
+        diff_net_names.insert(board.net_name(Some(dp.pos_net)).to_ascii_uppercase());
+        diff_net_names.insert(board.net_name(Some(dp.neg_net)).to_ascii_uppercase());
+        diff_companion_map.insert(dp.neg_net, (dp.pos_net, dp.target_pitch_cells));
     }
     let mut rf_net_ids = HashSet::new();
     for (&cid, cs) in &semantics.components {
@@ -222,6 +271,8 @@ pub fn route_board_in_place(
 
     let mut net_half_w_um: Vec<u16> = vec![75; grid.dense_to_net.len().max(1)];
     let mut routed_nets: Vec<RoutedNet> = Vec::new();
+    let mut fly_by_nets = 0usize;
+    let mut balanced_tree_nets = 0usize;
     for (nid, pids) in net_pads {
         if pids.len() < 2 {
             continue;
@@ -278,8 +329,35 @@ pub fn route_board_in_place(
             continue;
         }
 
-        let mst_pairs = build_mst_pairs(&entries);
+        let (topo_kind, mst_pairs) = synthesize_net_topology(
+            board,
+            semantics,
+            nid,
+            &net_name,
+            priority_tier,
+            &valid_pids,
+            &entries,
+        );
+        if topo_kind == SignalTopologyKind::FlyByDaisyChain {
+            fly_by_nets += 1;
+        } else if topo_kind == SignalTopologyKind::BalancedTree {
+            balanced_tree_nets += 1;
+        }
         let pair_cnt = mst_pairs.len();
+        let (protect_corridor, aggressor_strength, victim_sensitivity) =
+            if let Some(prof) = semantics.physics.net_profiles.get(&nid) {
+                (
+                    prof.protect_return_corridor,
+                    prof.aggressor_strength,
+                    prof.victim_sensitivity,
+                )
+            } else {
+                (
+                    priority_tier == PriorityTier::P0CriticalSiRf,
+                    1.0,
+                    1.0,
+                )
+            };
         routed_nets.push(RoutedNet {
             net_id: nid,
             dense_id,
@@ -288,12 +366,16 @@ pub fn route_board_in_place(
             width_um,
             is_rf_top_only,
             prefer_top_layer,
+            protect_corridor,
+            aggressor_strength,
+            victim_sensitivity,
             pad_ids: valid_pids,
             entries,
             mst_pairs,
             paths: vec![None; pair_cnt],
             pair_necked: vec![false; pair_cnt],
             claimed_cells: Vec::new(),
+            em_core_cells: Vec::new(),
             core_cells: HashSet::new(),
             vias: Vec::new(),
         });
@@ -323,18 +405,25 @@ pub fn route_board_in_place(
         let sub_prio = |rn: &RoutedNet| -> u8 {
             if rn.is_rf_top_only {
                 0
-            } else if diff_net_names.contains(&rn.net_name.to_ascii_uppercase()) {
-                1
+            } else if diff_net_ids.contains(&rn.net_id)
+                || diff_net_names.contains(&rn.net_name.to_ascii_uppercase())
+            {
+                // Route pos leg immediately before neg leg so neg receives live parallel co-routing guidance!
+                if diff_companion_map.contains_key(&rn.net_id) {
+                    2
+                } else {
+                    1
+                }
             } else if rn.prefer_top_layer {
-                2
-            } else if rn.width_um >= 450 {
                 3
-            } else if rn.width_um >= 300 {
+            } else if rn.width_um >= 450 {
                 4
-            } else if rn.entries.len() <= 3 {
+            } else if rn.width_um >= 300 {
                 5
-            } else {
+            } else if rn.entries.len() <= 3 {
                 6
+            } else {
+                7
             }
         };
         let span = |rn: &RoutedNet| -> i32 {
@@ -374,10 +463,18 @@ pub fn route_board_in_place(
             let allow_soft_sharing = iter + 2 < config.max_pathfinder_iters;
         let mut rerouted_any = false;
 
-        for rn in &mut routed_nets {
+        let net_id_to_ridx: HashMap<NetId, usize> = routed_nets
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.net_id, i))
+            .collect();
+        let n_nets_len = routed_nets.len();
+
+        for r_idx in 0..n_nets_len {
             let needs_route = if iter == 0 {
                 true
             } else {
+                let rn = &routed_nets[r_idx];
                 let has_unrouted = rn.paths.iter().any(Option::is_none);
                 has_unrouted || has_net_clearance_conflict(&grid, rn, &net_half_w_um)
             };
@@ -386,14 +483,42 @@ pub fn route_board_in_place(
             }
             rerouted_any = true;
 
-            // Rip-up current occupancy of this net
-            unclaim_net(&mut grid, rn);
+            // Gather live companion differential leg path (if routing the `neg` leg of a diff pair!)
+            let diff_guide: Option<(Vec<GridPt>, f32)> = diff_companion_map
+                .get(&routed_nets[r_idx].net_id)
+                .and_then(|&(pos_nid, pitch)| {
+                    let &pidx = net_id_to_ridx.get(&pos_nid)?;
+                    let pts: Vec<GridPt> = routed_nets[pidx]
+                        .paths
+                        .iter()
+                        .flatten()
+                        .flat_map(|p| p.iter().copied())
+                        .collect();
+                    if pts.is_empty() {
+                        None
+                    } else {
+                        Some((pts, pitch))
+                    }
+                });
+            let diff_guide_ref = diff_guide.as_ref().map(|(v, p)| (v.as_slice(), *p));
 
-            // Route every MST edge (treating already-routed core cells of THIS net as 0-cost Steiner targets!)
+            let rn = &mut routed_nets[r_idx];
+            // Rip-up current occupancy of this net (both routing grid & EM potential fields)
+            unclaim_net(&mut grid, &mut em_fields, rn);
+
+            // Route every topology edge (treating already-routed core cells of THIS net as 0-cost Steiner targets!)
             let mut new_paths = vec![None; rn.mst_pairs.len()];
             let mut new_necked = vec![false; rn.mst_pairs.len()];
             rn.core_cells.clear();
             let my_hw_um = rn.width_um / 2;
+            let em_params = AstarEmParams {
+                protect_corridor: rn.protect_corridor,
+                aggressor_strength: rn.aggressor_strength,
+                victim_sensitivity: rn.victim_sensitivity,
+            };
+            // Howard Johnson §5.3.1.5: moderate bend cost during initial routing so return-corridor
+            // continuity & crosstalk avoidance dominate cosmetic straightness (45° Glossing cleans up later).
+            let init_bend_pen = 0.20f32;
             for (pi, &(ia, ib)) in rn.mst_pairs.iter().enumerate() {
                 let start = rn.entries[ia];
                 let goal = rn.entries[ib];
@@ -404,6 +529,9 @@ pub fn route_board_in_place(
                 }
                 let mut path = astar_route_pair(
                     &grid,
+                    &em_fields,
+                    em_params,
+                    diff_guide_ref,
                     start,
                     goal,
                     rn.dense_id,
@@ -414,7 +542,7 @@ pub fn route_board_in_place(
                     &rn.core_cells,
                     pres_cost,
                     allow_soft_sharing,
-                    0.28, // mild bend penalty keeps initial paths straight instead of zig-zag staircases
+                    init_bend_pen,
                     0.0,
                     config.max_astar_expansions,
                     &mut g_score,
@@ -434,6 +562,9 @@ pub fn route_board_in_place(
                     }
                     path = astar_route_pair(
                         &grid,
+                        &em_fields,
+                        em_params,
+                        diff_guide_ref,
                         start,
                         goal,
                         rn.dense_id,
@@ -444,7 +575,7 @@ pub fn route_board_in_place(
                         &rn.core_cells,
                         pres_cost,
                         allow_soft_sharing,
-                        0.28,
+                        init_bend_pen,
                         0.0,
                         config.max_astar_expansions,
                         &mut g_score,
@@ -468,7 +599,7 @@ pub fn route_board_in_place(
             }
             rn.paths = new_paths;
             rn.pair_necked = new_necked;
-            claim_net(&mut grid, rn);
+            claim_net(&mut grid, &mut em_fields, rn);
         }
 
         // Count remaining conflict cells & update PathFinder history costs
@@ -510,14 +641,15 @@ pub fn route_board_in_place(
         pres_cost = (pres_cost * 1.45).min(60.0);
     }
 
-    // 2b & 2c. 2-Pass Topological Trace Push-and-Shove + Whole-Board Trace Glossing & 45° Straightening!
+    // 2b & 2c. Quality-first 3-Pass Topological Trace Push-and-Shove + 2-Pass Whole-Board Trace Glossing!
     let mut traces_shoved = 0usize;
     let mut traces_glossed = 0usize;
     let mut bends_removed = 0usize;
     if config.enable_shove_and_gloss {
-        for _ in 0..2 {
+        for _ in 0..3 {
             let s = push_and_shove_unrouted_nets(
                 &mut grid,
+                &mut em_fields,
                 &mut routed_nets,
                 &net_half_w_um,
                 config.max_astar_expansions,
@@ -533,20 +665,106 @@ pub fn route_board_in_place(
                 break;
             }
         }
-        let (glossed, bends) = gloss_and_straighten_all_nets(
-            &mut grid,
-            &mut routed_nets,
-            &net_half_w_um,
-            config.max_astar_expansions,
-            &mut g_score,
-            &mut came_from,
-            &mut came_dir,
-            &mut visited_stamp,
-            &mut cur_stamp,
-            &mut heap,
-        );
-        traces_glossed = glossed;
-        bends_removed = bends;
+        for _ in 0..2 {
+            let (glossed, bends) = gloss_and_straighten_all_nets(
+                &mut grid,
+                &mut em_fields,
+                &mut routed_nets,
+                &net_half_w_um,
+                config.max_astar_expansions,
+                &mut g_score,
+                &mut came_from,
+                &mut came_dir,
+                &mut visited_stamp,
+                &mut cur_stamp,
+                &mut heap,
+            );
+            traces_glossed += glossed;
+            bends_removed += bends;
+            if glossed == 0 && bends == 0 {
+                break;
+            }
+        }
+    }
+
+    // 2d. Strict Final Conflict Eviction Pass: guarantee ZERO overlapping/conflicted nets survive!
+    for _ in 0..4 {
+        let mut evicted_any = false;
+        for rn in &mut routed_nets {
+            if !has_net_clearance_conflict(&grid, rn, &net_half_w_um) {
+                continue;
+            }
+            evicted_any = true;
+            unclaim_net(&mut grid, &mut em_fields, rn);
+            // 2d Strict Final Conflict Eviction: temporarily bypass soft EM bias so zero-DRC conflict clearance dominates 100%
+            let saved_em = (rn.protect_corridor, rn.aggressor_strength, rn.victim_sensitivity);
+            rn.protect_corridor = false;
+            rn.aggressor_strength = 0.0;
+            rn.victim_sensitivity = 0.0;
+            let _ = reroute_net_strict(
+                &grid,
+                &em_fields,
+                rn,
+                &net_half_w_um,
+                0.28,
+                0.0,
+                config.max_astar_expansions,
+                &mut g_score,
+                &mut came_from,
+                &mut came_dir,
+                &mut visited_stamp,
+                &mut cur_stamp,
+                &mut heap,
+            );
+            (rn.protect_corridor, rn.aggressor_strength, rn.victim_sensitivity) = saved_em;
+            // Final absolute guarantee: if a branch still lands inside a foreign clearance halo at goal_idx,
+            // drop ONLY that conflicting branch cleanly rather than leaving a DRC short!
+            for (pi, path_opt) in rn.paths.iter_mut().enumerate() {
+                if let Some(ref path) = path_opt {
+                    let eff_hw = if rn.pair_necked[pi] {
+                        100
+                    } else {
+                        rn.width_um / 2
+                    };
+                    let bad_track = path.iter().any(|pt| {
+                        !check_cell_clearance(
+                            &grid,
+                            pt.layer as usize,
+                            pt.y as usize,
+                            pt.x as usize,
+                            rn.dense_id,
+                            eff_hw,
+                            &net_half_w_um,
+                        )
+                        .0
+                    });
+                    let bad_via = path.windows(2).any(|w| {
+                        w[0].layer != w[1].layer
+                            && !check_via_clearance(
+                                &grid,
+                                w[1].y as usize,
+                                w[1].x as usize,
+                                rn.dense_id,
+                            )
+                            .0
+                    });
+                    if bad_track || bad_via {
+                        *path_opt = None;
+                    }
+                }
+            }
+            rn.core_cells.clear();
+            for path in rn.paths.iter().flatten() {
+                for pt in path {
+                    rn.core_cells
+                        .insert(grid.idx(pt.layer as usize, pt.y as usize, pt.x as usize));
+                }
+            }
+            claim_net(&mut grid, &mut em_fields, rn);
+        }
+        if !evicted_any {
+            break;
+        }
     }
 
     // 3. Emit simplified 45° Tracks & Vias into CanonicalBoard + compute exact per-net metrics
@@ -634,9 +852,11 @@ pub fn route_board_in_place(
             let stub_a_um = if fine_a { branch_w_um.min(150) } else { branch_w_um };
             let stub_b_um = if fine_b { branch_w_um.min(150) } else { branch_w_um };
 
-            // Connect exact physical pad A -> entry cell A (tapered neck-down on fine-pitch QFN pins!)
+            // Connect exact physical pad A -> entry cell A (strictly guarded: must match entry A & <= 1.2mm!)
             let p_start = grid.cell_to_world_nm(path[0].x, path[0].y);
-            if pa_world != p_start {
+            let dist_a_mm = ((pa_world.x.0 - p_start.x.0) as f64 / 1_000_000.0)
+                .hypot((pa_world.y.0 - p_start.y.0) as f64 / 1_000_000.0);
+            if pa_world != p_start && path[0] == rn.entries[ia] && dist_a_mm <= 1.25 {
                 let d_stub = emit_segment(
                     board,
                     rn.net_id,
@@ -696,9 +916,11 @@ pub fn route_board_in_place(
                 e.0 += 1;
                 e.1 += d_seg;
             }
-            // Connect entry cell B -> exact physical pad B (tapered neck-down on fine-pitch QFN pins!)
+            // Connect entry cell B -> exact physical pad B (strictly guarded: must match entry B & <= 1.2mm!)
             let p_end = grid.cell_to_world_nm(last.x, last.y);
-            if pb_world != p_end {
+            let dist_b_mm = ((pb_world.x.0 - p_end.x.0) as f64 / 1_000_000.0)
+                .hypot((pb_world.y.0 - p_end.y.0) as f64 / 1_000_000.0);
+            if pb_world != p_end && last == rn.entries[ib] && dist_b_mm <= 1.25 {
                 let d_stub = emit_segment(
                     board,
                     rn.net_id,
@@ -779,19 +1001,51 @@ pub fn route_board_in_place(
         .filter(|rn| has_net_clearance_conflict(&grid, rn, &net_half_w_um))
         .count();
 
-    // 4. Dual-Side GND Copper Pour Zones (clipped clear of RF keepout!) + Safe GND Stitching Vias
-    let (gnd_pour_zones, gnd_stitching_vias) = if config.add_gnd_pour_and_stitching {
-        add_gnd_pour_and_stitching_vias(board, semantics, &mut grid, config)
+    // 3b. M3-T2 Differential Pair Flight-Time Skew Matching & Anti-Self-Coupling Meander (Johnson §6.10.2 & §12.8)
+    let diff_match = if config.enable_shove_and_gloss && !diff_pairs.is_empty() {
+        match_differential_pairs_in_place(board, semantics, &diff_pairs, 127)
     } else {
-        (0, 0)
+        crate::diff_meander::DiffMatchReport::default()
     };
 
-    // 5. Continuous-Geometry Sub-Grid Copper DRC Legalizer (resolves 0.089-0.125mm grid pinches -> >= 0.132mm!)
-    let (copper_legalized_nudges, copper_legalized_trims) = if config.legalize_copper_drc {
-        let leg = legalize_routed_copper(board, 127, 132);
-        (leg.vertices_nudged + leg.vias_nudged, leg.segments_trimmed)
+    // 4. Dual-Side GND Copper Pour Zones (clipped clear of RF keepout!) + Companion Return Vias + Safe GND Stitching Vias
+    let (gnd_pour_zones, gnd_stitching_vias, companion_return_vias) =
+        if config.add_gnd_pour_and_stitching {
+            add_gnd_pour_and_stitching_vias(
+                board,
+                semantics,
+                &routed_nets,
+                &mut grid,
+                &mut em_fields,
+                config,
+            )
+        } else {
+            (0, 0, 0)
+        };
+
+    // 5. Continuous-Geometry Sub-Grid Elastic Copper DRC Legalizer + Exact 1nm Zero-Crossing Audit!
+    let (
+        copper_legalized_nudges,
+        copper_legalized_bows,
+        copper_legalized_trims,
+        same_layer_crossings,
+    ) = if config.legalize_copper_drc {
+        let leg = legalize_routed_copper(board, 127, 129);
+        (
+            leg.vertices_nudged + leg.vias_nudged,
+            leg.segments_bowed,
+            leg.segments_trimmed,
+            leg.same_layer_crossings,
+        )
     } else {
-        (0, 0)
+        (0, 0, 0, 0)
+    };
+
+    // 6. M3-T3 Post-Route EMC Hardening: prune floating dead-copper islands + JLCPCB 0.15 mm silkscreen-to-pad legalizer!
+    let post_emc = if config.legalize_copper_drc {
+        harden_post_route_emc_and_silkscreen(board, 150)
+    } else {
+        crate::post_emc::PostEmcReport::default()
     };
     let completion_pct = if total_conns == 0 {
         100.0
@@ -841,6 +1095,7 @@ pub fn route_board_in_place(
         total_wire_length_mm: total_wire_len_mm,
         total_vias,
         gnd_stitching_vias,
+        companion_return_vias,
         gnd_pour_zones,
         avg_detour_ratio,
         pathfinder_iters: iters_run,
@@ -849,7 +1104,17 @@ pub fn route_board_in_place(
         traces_glossed,
         bends_removed,
         copper_legalized_nudges,
+        copper_legalized_bows,
         copper_legalized_trims,
+        same_layer_crossings,
+        fly_by_nets,
+        balanced_tree_nets,
+        diff_pairs_matched: diff_match.pairs_matched,
+        diff_meanders_inserted: diff_match.meanders_inserted,
+        diff_max_skew_mm: diff_match.max_skew_after_mm,
+        dead_copper_removed: post_emc.dead_copper_islands_removed,
+        silkscreen_relocated: post_emc.silkscreen_items_relocated,
+        silkscreen_clipped: post_emc.silkscreen_strokes_clipped,
         width_tier_stats,
         priority_tier_stats,
         worst_nets,
@@ -881,40 +1146,12 @@ fn emit_segment(
     dx.hypot(dy)
 }
 
-fn build_mst_pairs(entries: &[GridPt]) -> Vec<(usize, usize)> {
-    let m = entries.len();
-    if m < 2 {
-        return Vec::new();
-    }
-    let mut in_tree = vec![false; m];
-    in_tree[0] = true;
-    let mut pairs = Vec::with_capacity(m - 1);
-    for _ in 1..m {
-        let mut best = (0usize, 0usize, i32::MAX);
-        for i in 0..m {
-            if !in_tree[i] {
-                continue;
-            }
-            for j in 0..m {
-                if in_tree[j] {
-                    continue;
-                }
-                let d = (entries[i].x as i32 - entries[j].x as i32).abs()
-                    + (entries[i].y as i32 - entries[j].y as i32).abs();
-                if d < best.2 {
-                    best = (i, j, d);
-                }
-            }
-        }
-        in_tree[best.1] = true;
-        pairs.push((best.0, best.1));
-    }
-    pairs
-}
-
 #[allow(clippy::too_many_arguments)]
 fn astar_route_pair(
     grid: &RoutingGrid,
+    em_fields: &EmFieldGrid,
+    em_params: AstarEmParams,
+    diff_guide: Option<(&[GridPt], f32)>,
     start: GridPt,
     goal: GridPt,
     net_dense: i32,
@@ -977,7 +1214,7 @@ fn astar_route_pair(
     let need_wide_static = my_hw_um >= 140; // >= 280um power/RF trunks need 4-neighbor static pad clearance!
     let via_step_cost = if prefer_top_layer { 26.0f32 } else { 5.5f32 };
     let base_dist = heur(start.x, start.y, start.layer);
-    let max_g_limit = (base_dist * 4.0 + 55.0).max(95.0);
+    let max_g_limit = (base_dist * 4.5 + 60.0).max(105.0);
 
     while let Some(top) = heap.pop() {
         let u = top.idx;
@@ -987,7 +1224,7 @@ fn astar_route_pair(
         if !allow_soft_sharing && top.g_cost > max_g_limit {
             break;
         }
-        if u == goal_idx || (u != start_idx && same_net_core.contains(&u) && same_net_core.contains(&goal_idx)) {
+        if u == goal_idx {
             found_idx = Some(u);
             break;
         }
@@ -1040,22 +1277,24 @@ fn astar_route_pair(
                     }
                 }
             }
-            // Diagonal corner-cut guard: prevent diagonal jumps squeezing diagonally between two obstacles
-            // AND prevent >= 0.20 mm diagonal traces from parallel-hugging another net at 0.283mm (`0.108mm` gap!)
+            // Diagonal corner-cut & X-crossing guard:
+            // 1. Never jump diagonally between two static obstacles
+            // 2. When strict (`!allow_soft_sharing`), NEVER diagonally X-cross a foreign trace `(uy,vx)-(vy,ux)`
+            //    and never let `>= 0.18 mm` traces parallel-hug another trace diagonally at 0.283mm!
             if dx != 0 && dy != 0 {
                 let c1 = grid.can_enter_static(layer, uy, vx, net_dense);
                 let c2 = grid.can_enter_static(layer, vy, ux, net_dense);
                 if !c1 && !c2 {
                     continue;
                 }
-                if !allow_soft_sharing && my_hw_um >= 90 && v != goal_idx {
+                if !allow_soft_sharing {
                     let s1 = grid.idx(layer, uy, vx);
                     let s2 = grid.idx(layer, vy, ux);
                     let bad_s1 = grid.dyn_occ[s1] > 0
                         && !(grid.dyn_occ[s1] == 1 && grid.dyn_single_net[s1] == net_dense);
                     let bad_s2 = grid.dyn_occ[s2] > 0
                         && !(grid.dyn_occ[s2] == 1 && grid.dyn_single_net[s2] == net_dense);
-                    if bad_s1 || bad_s2 {
+                    if (bad_s1 && bad_s2) || (my_hw_um >= 90 && v != goal_idx && (bad_s1 || bad_s2)) {
                         continue;
                     }
                 }
@@ -1064,8 +1303,13 @@ fn astar_route_pair(
             // Symmetric width-aware Euclidean clearance check (`my_hw + other_hw + 145um`)
             let (own_cell, clash_occ) =
                 check_cell_clearance(grid, layer, vy, vx, net_dense, my_hw_um, net_half_w_um);
-            if !own_cell && !allow_soft_sharing && v != goal_idx {
-                continue;
+            if !allow_soft_sharing {
+                // Never step directly onto another net's occupied copper cell, even at `goal_idx`!
+                let direct_foreign = grid.dyn_occ[v] > 0
+                    && !(grid.dyn_occ[v] == 1 && grid.dyn_single_net[v] == net_dense);
+                if direct_foreign || (!own_cell && v != goal_idx) {
+                    continue;
+                }
             }
 
             // Orthogonal layer preference: F.Cu prefers Horizontal, B.Cu prefers Vertical (+0.18 wrong-way bias)
@@ -1106,10 +1350,31 @@ fn astar_route_pair(
             } else {
                 (1.0 + grid.hist_cost[v]) * pres_cost * (clash_occ as f32)
             };
+            // M3-T1 O(1) 2.5D EM potential lookup (±3H return corridor shadow + Lorentzian aggressor halo)
+            let em_cost = if v == goal_idx {
+                0.0
+            } else {
+                em_fields.planar_em_cost(
+                    grid,
+                    layer,
+                    vy,
+                    vx,
+                    net_dense,
+                    em_params.protect_corridor,
+                    em_params.victim_sensitivity,
+                )
+            };
+            let diff_cost = if v == goal_idx {
+                0.0
+            } else if let Some((pos_pts, pitch)) = diff_guide {
+                diff_companion_step_cost(pos_pts, layer, vx, vy, pitch)
+            } else {
+                0.0
+            };
             let step_cost = if same_net_core.contains(&v) {
                 0.15 // Encourage clean Steiner T-junction sharing within the same net!
             } else {
-                base_d + ortho_bias + bend_cost + xtalk_cost + cong_penalty
+                base_d + ortho_bias + bend_cost + xtalk_cost + em_cost + diff_cost + cong_penalty
             };
 
             let cand_g = top.g_cost + step_cost;
@@ -1133,13 +1398,21 @@ fn astar_route_pair(
             let v = grid.idx(other_l, uy, ux);
             if v == goal_idx || grid.can_enter_static(other_l, uy, ux, net_dense) {
                 let (own_via, via_clash) = check_via_clearance(grid, uy, ux, net_dense);
-                if own_via || allow_soft_sharing || v == goal_idx {
+                if own_via || allow_soft_sharing {
                     let via_cong = if own_via {
                         0.0
                     } else {
                         (1.0 + grid.hist_cost[v]) * pres_cost * (via_clash as f32) * 1.8
                     };
-                    let cand_g = top.g_cost + via_step_cost + via_cong;
+                    // M3-T1 O(1) return-path anchor distance surcharge (Howard Johnson §5.5.5.1)
+                    let via_ret_cost = em_fields.via_return_cost(
+                        uy,
+                        ux,
+                        em_params.protect_corridor,
+                        em_params.aggressor_strength,
+                        em_params.victim_sensitivity,
+                    );
+                    let cand_g = top.g_cost + via_step_cost + via_ret_cost + via_cong;
                     let is_better = visited_stamp[v] != stamp || cand_g < g_score[v];
                     if is_better {
                         visited_stamp[v] = stamp;
@@ -1194,6 +1467,13 @@ fn has_net_clearance_conflict(grid: &RoutingGrid, rn: &RoutedNet, net_half_w_um:
                 net_half_w_um,
             );
             if !ok {
+                return true;
+            }
+        }
+        for w in path.windows(2) {
+            if w[0].layer != w[1].layer
+                && !check_via_clearance(grid, w[1].y as usize, w[1].x as usize, rn.dense_id).0
+            {
                 return true;
             }
         }
@@ -1346,9 +1626,11 @@ fn check_via_clearance(grid: &RoutingGrid, y: usize, x: usize, net_dense: i32) -
 }
 
 /// Claims exact trace centerline cells (with exact branch half-width, accounting for neck-downs!)
-/// + 1-cell via barrel footprint (`0.55 mm` OD) into `dyn_occ` & `dyn_hw_um`.
-fn claim_net(grid: &mut RoutingGrid, rn: &mut RoutedNet) {
+/// and 1-cell via barrel footprint (`0.55 mm` OD) into `dyn_occ` & `dyn_hw_um`, and stamps the
+/// net's `±3H` return-corridor shadow & Lorentzian aggressor field into `EmFieldGrid`.
+fn claim_net(grid: &mut RoutingGrid, em_fields: &mut EmFieldGrid, rn: &mut RoutedNet) {
     let mut cell_hw_map: HashMap<usize, u16> = HashMap::new();
+    let mut core_uniq: HashSet<usize> = HashSet::new();
     rn.vias.clear();
     let nx = grid.nx as i32;
     let ny = grid.ny as i32;
@@ -1363,6 +1645,7 @@ fn claim_net(grid: &mut RoutingGrid, rn: &mut RoutedNet) {
         for (k, &pt) in path.iter().enumerate() {
             let l = pt.layer as usize;
             let c = grid.idx(l, pt.y as usize, pt.x as usize);
+            core_uniq.insert(c);
             cell_hw_map
                 .entry(c)
                 .and_modify(|h| *h = (*h).max(eff_hw))
@@ -1428,9 +1711,25 @@ fn claim_net(grid: &mut RoutingGrid, rn: &mut RoutedNet) {
             }
         }
     }
+    rn.em_core_cells = core_uniq.into_iter().collect();
+    em_fields.update_net_footprint(
+        &rn.em_core_cells,
+        rn.protect_corridor,
+        rn.aggressor_strength,
+        true,
+    );
 }
 
-fn unclaim_net(grid: &mut RoutingGrid, rn: &mut RoutedNet) {
+fn unclaim_net(grid: &mut RoutingGrid, em_fields: &mut EmFieldGrid, rn: &mut RoutedNet) {
+    if !rn.em_core_cells.is_empty() {
+        em_fields.update_net_footprint(
+            &rn.em_core_cells,
+            rn.protect_corridor,
+            rn.aggressor_strength,
+            false,
+        );
+        rn.em_core_cells.clear();
+    }
     let plane = grid.nx * grid.ny;
     let nx = grid.nx as i32;
     let ny = grid.ny as i32;
@@ -1465,24 +1764,27 @@ fn unclaim_net(grid: &mut RoutingGrid, rn: &mut RoutedNet) {
 }
 
 /// Adds Dual-Side (`F.Cu` & `B.Cu`) GND Copper Zones clipped safely away from `RF_ANTENNA_KEEPOUT_*`,
-/// plus safe GND Stitching Vias (`0.60/0.30 mm`) beside SMD GND pads & open board perimeter!
+/// **Stage A**: Companion GND Return Vias beside high-speed signal vias (Howard Johnson §5.5.5.1),
+/// **Stage B**: Safe GND Stitching Vias beside SMD GND pads!
 fn add_gnd_pour_and_stitching_vias(
     board: &mut CanonicalBoard,
     semantics: &SemanticAnalysis,
+    routed_nets: &[RoutedNet],
     grid: &mut RoutingGrid,
+    em_fields: &mut EmFieldGrid,
     config: RouteConfig,
-) -> (usize, usize) {
+) -> (usize, usize, usize) {
     let Some(&gnd_net) = semantics.global_gnd_nets.iter().next() else {
-        return (0, 0);
+        return (0, 0, 0);
     };
     let Some(&gnd_dense) = grid.net_to_dense.get(&gnd_net) else {
-        return (0, 0);
+        return (0, 0, 0);
     };
     let Some(bbox) = board.board_bbox() else {
-        return (0, 0);
+        return (0, 0, 0);
     };
     let Some(poly) = BoardPolygon::from_board(board) else {
-        return (0, 0);
+        return (0, 0, 0);
     };
 
     // Determine safe Y-range for GND pour clipped away from any RfAntenna keepout!
@@ -1548,45 +1850,147 @@ fn add_gnd_pour_and_stitching_vias(
         }
     }
 
-    // Drop safe GND stitching vias near SMD GND pads (keeping >= 2.2 mm via-to-via spacing and 0 DRC collision!)
+    // Drop safe GND stitching vias:
+    // Stage A: Companion GND Return Vias adjacent to high-speed P0/P2 signal vias when nearest GND > 1.4 mm!
+    // Stage B: General SMD GND pad stitching vias across the board!
     let mut stitch_pts: Vec<(u16, u16)> = Vec::new();
+    let mut companion_pts: Vec<(u16, u16)> = Vec::new();
     let nx = grid.nx as i32;
     let ny = grid.ny as i32;
 
-    let is_safe_stitch = |gx: i32, gy: i32, grid: &RoutingGrid, existing: &[(u16, u16)]| -> bool {
-        if gx < 4 || gy < 4 || gx >= nx - 4 || gy >= ny - 4 {
-            return false;
-        }
-        if !grid.can_place_via_static(gy as usize, gx as usize, gnd_dense) {
-            return false;
-        }
-        // Check 3-cell radius (`0.63 mm`) on ALL layers so 0.55 mm GND stitching vias clear even 0.50 mm power trunks!
-        for vl in 0..grid.layers {
-            for dy in -3..=3 {
-                for dx in -3..=3 {
-                    let d2 = dx * dx + dy * dy;
-                    if d2 > 10 {
-                        continue;
-                    }
-                    let c = grid.idx(vl, (gy + dy) as usize, (gx + dx) as usize);
-                    if grid.dyn_occ[c] > 0 {
-                        return false;
-                    }
-                    if d2 <= 5 {
-                        let ow = grid.static_owner[c];
-                        if ow != OWNER_FREE && ow != gnd_dense {
+    let is_safe_stitch =
+        |gx: i32, gy: i32, min_via_dist_cells2: i32, grid: &RoutingGrid, existing: &[(u16, u16)]| -> bool {
+            if gx < 4 || gy < 4 || gx >= nx - 4 || gy >= ny - 4 {
+                return false;
+            }
+            if !grid.can_place_via_static(gy as usize, gx as usize, gnd_dense) {
+                return false;
+            }
+            // Check 3-cell radius (`0.63 mm`) on ALL layers so 0.58 mm GND stitching vias clear even 0.50 mm power trunks!
+            for vl in 0..grid.layers {
+                for dy in -3..=3 {
+                    for dx in -3..=3 {
+                        let d2 = dx * dx + dy * dy;
+                        if d2 > 10 {
+                            continue;
+                        }
+                        let c = grid.idx(vl, (gy + dy) as usize, (gx + dx) as usize);
+                        if grid.dyn_occ[c] > 0 {
                             return false;
+                        }
+                        if d2 <= 5 {
+                            let ow = grid.static_owner[c];
+                            if ow != OWNER_FREE && ow != gnd_dense {
+                                return false;
+                            }
                         }
                     }
                 }
             }
+            existing
+                .iter()
+                .all(|&(ex, ey)| (ex as i32 - gx).pow(2) + (ey as i32 - gy).pow(2) >= min_via_dist_cells2)
+        };
+
+    let reserve_gnd_via = |gx: u16, gy: u16, grid: &mut RoutingGrid, em_fields: &mut EmFieldGrid| {
+        for vl in 0..grid.layers {
+            for sy in -2..=2 {
+                for sx in -2..=2 {
+                    if sx * sx + sy * sy <= 5 {
+                        let c = grid.idx(
+                            vl,
+                            (gy as i32 + sy) as usize,
+                            (gx as i32 + sx) as usize,
+                        );
+                        let c2 = grid.idx2d(
+                            (gy as i32 + sy) as usize,
+                            (gx as i32 + sx) as usize,
+                        );
+                        grid.dyn_occ[c] = grid.dyn_occ[c].saturating_add(1);
+                        grid.via_blocked_owner[c2] = OWNER_HARD_BLOCK;
+                    }
+                }
+            }
         }
-        // Minimum spacing between stitching vias (>= 2.2 mm = 11 cells)
-        existing
-            .iter()
-            .all(|&(ex, ey)| (ex as i32 - gx).pow(2) + (ey as i32 - gy).pow(2) >= 121)
+        em_fields.register_gnd_via(gx as usize, gy as usize);
     };
 
+    // Stage A: Companion GND return vias for high-speed signal layer transitions (Howard Johnson §5.5.5.1)
+    for rn in routed_nets {
+        if !(rn.protect_corridor || rn.aggressor_strength >= 2.0) {
+            continue;
+        }
+        for &(vx, vy) in &rn.vias {
+            let d_ret = em_fields.return_anchor_dist_mm[em_fields.idx2d(vy as usize, vx as usize)];
+            if d_ret <= 1.4 {
+                continue;
+            }
+            let cx = vx as i32;
+            let cy = vy as i32;
+            'comp_ring: for r in 4..=9i32 {
+                for dy in -r..=r {
+                    for dx in -r..=r {
+                        if dx.abs().max(dy.abs()) != r {
+                            continue;
+                        }
+                        if is_safe_stitch(cx + dx, cy + dy, 64, grid, &stitch_pts) {
+                            let gx = (cx + dx) as u16;
+                            let gy = (cy + dy) as u16;
+                            stitch_pts.push((gx, gy));
+                            companion_pts.push((gx, gy));
+                            reserve_gnd_via(gx, gy, grid, em_fields);
+                            break 'comp_ring;
+                        }
+                    }
+                }
+            }
+            if companion_pts.len() >= 24 {
+                break;
+            }
+        }
+    }
+
+    // Stage A-bis: M3-T3 Crystal Guard-Ring GND Vias (Freescale AN2321: stitch GND perimeter around crystals)
+    for (&cid, cs) in &semantics.components {
+        if cs.role != autopcb_semantic::ComponentRole::Crystal {
+            continue;
+        }
+        let Some(comp) = board.components.get(cid) else {
+            continue;
+        };
+        let (fx, fy) = grid.world_to_cell_f32(comp.origin);
+        let cx = fx.round() as i32;
+        let cy = fy.round() as i32;
+        let mut placed_around = 0usize;
+        for r in 6..=11i32 {
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    if dx.abs().max(dy.abs()) != r {
+                        continue;
+                    }
+                    if is_safe_stitch(cx + dx, cy + dy, 64, grid, &stitch_pts) {
+                        let gx = (cx + dx) as u16;
+                        let gy = (cy + dy) as u16;
+                        stitch_pts.push((gx, gy));
+                        companion_pts.push((gx, gy));
+                        reserve_gnd_via(gx, gy, grid, em_fields);
+                        placed_around += 1;
+                        if placed_around >= 4 {
+                            break;
+                        }
+                    }
+                }
+                if placed_around >= 4 {
+                    break;
+                }
+            }
+            if placed_around >= 4 {
+                break;
+            }
+        }
+    }
+
+    // Stage B: General SMD GND pad stitching vias (keeping >= 2.2 mm spacing)
     let gnd_pad_positions: Vec<Point2> = board
         .pads
         .values()
@@ -1604,40 +2008,28 @@ fn add_gnd_pour_and_stitching_vias(
                     if dx.abs().max(dy.abs()) != r {
                         continue;
                     }
-                    if is_safe_stitch(cx + dx, cy + dy, grid, &stitch_pts) {
+                    if is_safe_stitch(cx + dx, cy + dy, 121, grid, &stitch_pts) {
                         let gx = (cx + dx) as u16;
                         let gy = (cy + dy) as u16;
                         stitch_pts.push((gx, gy));
-                        for vl in 0..grid.layers {
-                            for sy in -2..=2 {
-                                for sx in -2..=2 {
-                                    if sx * sx + sy * sy <= 5 {
-                                        let c = grid.idx(
-                                            vl,
-                                            (gy as i32 + sy) as usize,
-                                            (gx as i32 + sx) as usize,
-                                        );
-                                        let c2 = grid.idx2d(
-                                            (gy as i32 + sy) as usize,
-                                            (gx as i32 + sx) as usize,
-                                        );
-                                        grid.dyn_occ[c] = grid.dyn_occ[c].saturating_add(1);
-                                        grid.via_blocked_owner[c2] = OWNER_HARD_BLOCK;
-                                    }
-                                }
-                            }
-                        }
+                        reserve_gnd_via(gx, gy, grid, em_fields);
                         break 'ring;
                     }
                 }
             }
         }
-        if stitch_pts.len() >= 48 {
+        if stitch_pts.len() >= 56 {
             break;
         }
     }
 
+    let comp_set: HashSet<(u16, u16)> = companion_pts.iter().copied().collect();
     for &(gx, gy) in &stitch_pts {
+        let tag = if comp_set.contains(&(gx, gy)) {
+            "autopcb_gnd_return_companion"
+        } else {
+            "autopcb_gnd_stitch"
+        };
         board.vias.insert(Via {
             net: Some(gnd_net),
             position: grid.cell_to_world_nm(gx, gy),
@@ -1646,11 +2038,11 @@ fn add_gnd_pour_and_stitching_vias(
             start_layer: 0,
             end_layer: (grid.layers - 1) as u8,
             plating_thickness: Via::DEFAULT_PLATING_NM,
-            vendor_uuid: Some("autopcb_gnd_stitch".to_string()),
+            vendor_uuid: Some(tag.to_string()),
         });
     }
 
-    (zones_added, stitch_pts.len())
+    (zones_added, stitch_pts.len(), companion_pts.len())
 }
 
 /// Phase 2b: Topological Trace Push-and-Shove (`PNS`) for remaining unrouted connections.
@@ -1660,6 +2052,7 @@ fn add_gnd_pour_and_stitching_vias(
 #[allow(clippy::too_many_arguments)]
 fn push_and_shove_unrouted_nets(
     grid: &mut RoutingGrid,
+    em_fields: &mut EmFieldGrid,
     routed_nets: &mut [RoutedNet],
     net_half_w_um: &[u16],
     max_expansions: usize,
@@ -1693,6 +2086,11 @@ fn push_and_shove_unrouted_nets(
             let u_tier = routed_nets[u_idx].priority_tier;
             let u_rf_top = routed_nets[u_idx].is_rf_top_only;
             let u_pref_top = routed_nets[u_idx].prefer_top_layer;
+            let u_em = AstarEmParams {
+                protect_corridor: routed_nets[u_idx].protect_corridor,
+                aggressor_strength: routed_nets[u_idx].aggressor_strength,
+                victim_sensitivity: routed_nets[u_idx].victim_sensitivity,
+            };
 
             // Step 1: Discover shove candidate path allowing soft crossings
             *cur_stamp = cur_stamp.wrapping_add(1);
@@ -1704,6 +2102,9 @@ fn push_and_shove_unrouted_nets(
             let mut necked = false;
             let mut cand_path = astar_route_pair(
                 grid,
+                em_fields,
+                u_em,
+                None,
                 start,
                 goal,
                 u_dense,
@@ -1714,7 +2115,7 @@ fn push_and_shove_unrouted_nets(
                 &routed_nets[u_idx].core_cells,
                 6.5,
                 true,
-                0.35,
+                0.28,
                 0.0,
                 max_expansions,
                 g_score,
@@ -1734,6 +2135,9 @@ fn push_and_shove_unrouted_nets(
                 necked = true;
                 cand_path = astar_route_pair(
                     grid,
+                    em_fields,
+                    u_em,
+                    None,
                     start,
                     goal,
                     u_dense,
@@ -1744,7 +2148,7 @@ fn push_and_shove_unrouted_nets(
                     &routed_nets[u_idx].core_cells,
                     6.5,
                     true,
-                    0.35,
+                    0.28,
                     0.0,
                     max_expansions,
                     g_score,
@@ -1776,7 +2180,7 @@ fn push_and_shove_unrouted_nets(
 
             // If 0 blockers, it's already completely free — commit directly!
             if blockers.is_empty() {
-                unclaim_net(grid, &mut routed_nets[u_idx]);
+                unclaim_net(grid, em_fields, &mut routed_nets[u_idx]);
                 for pt in &cand {
                     routed_nets[u_idx].core_cells.insert(grid.idx(
                         pt.layer as usize,
@@ -1786,7 +2190,7 @@ fn push_and_shove_unrouted_nets(
                 }
                 routed_nets[u_idx].paths[pi] = Some(cand);
                 routed_nets[u_idx].pair_necked[pi] = necked;
-                claim_net(grid, &mut routed_nets[u_idx]);
+                claim_net(grid, em_fields, &mut routed_nets[u_idx]);
                 shoved_success += 1;
                 continue;
             }
@@ -1815,9 +2219,9 @@ fn push_and_shove_unrouted_nets(
 
             // Unclaim blockers + u, commit u's new path cleanly
             for &bi in &blockers {
-                unclaim_net(grid, &mut routed_nets[bi]);
+                unclaim_net(grid, em_fields, &mut routed_nets[bi]);
             }
-            unclaim_net(grid, &mut routed_nets[u_idx]);
+            unclaim_net(grid, em_fields, &mut routed_nets[u_idx]);
             for pt in &cand {
                 routed_nets[u_idx].core_cells.insert(grid.idx(
                     pt.layer as usize,
@@ -1827,7 +2231,7 @@ fn push_and_shove_unrouted_nets(
             }
             routed_nets[u_idx].paths[pi] = Some(cand);
             routed_nets[u_idx].pair_necked[pi] = necked;
-            claim_net(grid, &mut routed_nets[u_idx]);
+            claim_net(grid, em_fields, &mut routed_nets[u_idx]);
 
             // Step 4: Re-route every shoved blocker strictly with 0 conflicts!
             let mut all_ok = !has_net_clearance_conflict(grid, &routed_nets[u_idx], net_half_w_um);
@@ -1837,10 +2241,11 @@ fn push_and_shove_unrouted_nets(
                     let prev_routed = snap.paths.iter().filter(|p| p.is_some()).count();
                     let ok = reroute_net_strict(
                         grid,
+                        em_fields,
                         &mut routed_nets[bi],
                         net_half_w_um,
-                        0.45,
-                        0.15,
+                        0.32,
+                        0.12,
                         max_expansions,
                         g_score,
                         came_from,
@@ -1850,7 +2255,7 @@ fn push_and_shove_unrouted_nets(
                         heap,
                     );
                     let now_routed = routed_nets[bi].paths.iter().filter(|p| p.is_some()).count();
-                    claim_net(grid, &mut routed_nets[bi]);
+                    claim_net(grid, em_fields, &mut routed_nets[bi]);
                     if !ok
                         || now_routed < prev_routed
                         || has_net_clearance_conflict(grid, &routed_nets[bi], net_half_w_um)
@@ -1866,18 +2271,18 @@ fn push_and_shove_unrouted_nets(
             } else {
                 // Atomic rollback: restore exact pre-shove paths & grid occupancy!
                 for &bi in &blockers {
-                    unclaim_net(grid, &mut routed_nets[bi]);
+                    unclaim_net(grid, em_fields, &mut routed_nets[bi]);
                 }
-                unclaim_net(grid, &mut routed_nets[u_idx]);
+                unclaim_net(grid, em_fields, &mut routed_nets[u_idx]);
                 routed_nets[u_idx].paths = u_snap.0;
                 routed_nets[u_idx].pair_necked = u_snap.1;
                 routed_nets[u_idx].core_cells = u_snap.2;
-                claim_net(grid, &mut routed_nets[u_idx]);
+                claim_net(grid, em_fields, &mut routed_nets[u_idx]);
                 for snap in blocker_snaps {
                     routed_nets[snap.idx].paths = snap.paths;
                     routed_nets[snap.idx].pair_necked = snap.pair_necked;
                     routed_nets[snap.idx].core_cells = snap.core_cells;
-                    claim_net(grid, &mut routed_nets[snap.idx]);
+                    claim_net(grid, em_fields, &mut routed_nets[snap.idx]);
                 }
             }
         }
@@ -1965,6 +2370,7 @@ fn collect_blocking_nets(
 #[allow(clippy::too_many_arguments)]
 fn reroute_net_strict(
     grid: &RoutingGrid,
+    em_fields: &EmFieldGrid,
     rn: &mut RoutedNet,
     net_half_w_um: &[u16],
     bend_penalty: f32,
@@ -1981,6 +2387,11 @@ fn reroute_net_strict(
     let mut new_necked = vec![false; rn.mst_pairs.len()];
     rn.core_cells.clear();
     let my_hw_um = rn.width_um / 2;
+    let em_params = AstarEmParams {
+        protect_corridor: rn.protect_corridor,
+        aggressor_strength: rn.aggressor_strength,
+        victim_sensitivity: rn.victim_sensitivity,
+    };
     let mut all_prev_ok = true;
 
     for (pi, &(ia, ib)) in rn.mst_pairs.iter().enumerate() {
@@ -1994,6 +2405,9 @@ fn reroute_net_strict(
         }
         let mut path = astar_route_pair(
             grid,
+            em_fields,
+            em_params,
+            None,
             start,
             goal,
             rn.dense_id,
@@ -2022,6 +2436,9 @@ fn reroute_net_strict(
             }
             path = astar_route_pair(
                 grid,
+                em_fields,
+                em_params,
+                None,
                 start,
                 goal,
                 rn.dense_id,
@@ -2109,6 +2526,7 @@ fn net_gloss_cost(rn: &RoutedNet) -> (f32, usize, usize) {
 #[allow(clippy::too_many_arguments)]
 fn gloss_and_straighten_all_nets(
     grid: &mut RoutingGrid,
+    em_fields: &mut EmFieldGrid,
     routed_nets: &mut [RoutedNet],
     net_half_w_um: &[u16],
     max_expansions: usize,
@@ -2122,7 +2540,7 @@ fn gloss_and_straighten_all_nets(
     let mut glossed_nets = 0usize;
     let mut bends_removed = 0usize;
 
-    // Pass 1: Strict re-route glossing with bend penalty + parallel crosstalk spacing preference
+    // Pass 1: Strict re-route glossing with EM-aware spacing + 45° neatness
     for rn in routed_nets.iter_mut() {
         let routed_cnt = rn.paths.iter().filter(|p| p.is_some()).count();
         if routed_cnt == 0 {
@@ -2134,13 +2552,14 @@ fn gloss_and_straighten_all_nets(
         }
 
         let snap = (rn.paths.clone(), rn.pair_necked.clone(), rn.core_cells.clone());
-        unclaim_net(grid, rn);
+        unclaim_net(grid, em_fields, rn);
         let ok = reroute_net_strict(
             grid,
+            em_fields,
             rn,
             net_half_w_um,
-            0.75, // strong straightness preference
-            0.25, // gently spread parallel traces apart to lower crosstalk
+            0.55, // clean 45° straightness without overriding ±3H return corridors
+            0.22, // gently spread parallel traces apart to lower crosstalk
             max_expansions,
             g_score,
             came_from,
@@ -2156,14 +2575,14 @@ fn gloss_and_straighten_all_nets(
             && !has_net_clearance_conflict(grid, rn, net_half_w_um);
 
         if clean && new_cost + 0.40 < old_cost {
-            claim_net(grid, rn);
+            claim_net(grid, em_fields, rn);
             glossed_nets += 1;
             bends_removed += old_bends.saturating_sub(new_bends);
         } else {
             rn.paths = snap.0;
             rn.pair_necked = snap.1;
             rn.core_cells = snap.2;
-            claim_net(grid, rn);
+            claim_net(grid, em_fields, rn);
         }
     }
 
@@ -2172,7 +2591,7 @@ fn gloss_and_straighten_all_nets(
         if rn.paths.iter().all(Option::is_none) {
             continue;
         }
-        unclaim_net(grid, rn);
+        unclaim_net(grid, em_fields, rn);
         let mut net_changed = false;
         let dense = rn.dense_id;
         for (pi, path_opt) in rn.paths.iter_mut().enumerate() {
@@ -2200,7 +2619,7 @@ fn gloss_and_straighten_all_nets(
                 }
             }
         }
-        claim_net(grid, rn);
+        claim_net(grid, em_fields, rn);
     }
 
     (glossed_nets, bends_removed)

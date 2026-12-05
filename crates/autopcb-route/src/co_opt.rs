@@ -36,9 +36,9 @@ pub struct CoOptConfig {
 impl Default for CoOptConfig {
     fn default() -> Self {
         Self {
-            max_rounds: 5,
-            detour_threshold: 1.35,
-            max_nudges_per_round: 22,
+            max_rounds: 9,
+            detour_threshold: 1.28,
+            max_nudges_per_round: 28,
             edge_margin_mm: 0.55,
             gap_mm: 0.35,
         }
@@ -129,11 +129,11 @@ pub fn co_optimize_place_and_route(
     let board_bbox = input_board.board_bbox()?;
     let board_origin = board_bbox.min;
 
-    // Inner exploratory rounds use lean PathFinder iterations (10) + fast A* budget (16k) + Trace PNS & Glossing
-    // so 5 closed-loop SI rounds finish in ~15-25s while accurately measuring true routing & SI gradients!
+    // Quality-first exploratory rounds: 14 PathFinder iterations + 28k A* expansions + full PNS & Glossing
+    // so closed-loop SI gradients reflect true routability and converge to superior physical layouts!
     let inner_route_cfg = RouteConfig {
-        max_pathfinder_iters: route_cfg.max_pathfinder_iters.min(10),
-        max_astar_expansions: 16_000,
+        max_pathfinder_iters: route_cfg.max_pathfinder_iters.min(14),
+        max_astar_expansions: 28_000,
         add_gnd_pour_and_stitching: false,
         enable_shove_and_gloss: true,
         legalize_copper_drc: false,
@@ -245,8 +245,21 @@ pub fn co_optimize_place_and_route(
         };
         let cand_si = evaluate_board_si(&cand_board, semantics, &cand_report, &cand_metrics);
 
+        let best_p0_routed = best_report
+            .priority_tier_stats
+            .first()
+            .map(|t| t.routed_connections)
+            .unwrap_or(0);
+        let cand_p0_routed = cand_report
+            .priority_tier_stats
+            .first()
+            .map(|t| t.routed_connections)
+            .unwrap_or(0);
         let delta_e = cand_si.si_energy - best_si.si_energy;
-        let accepted = delta_e < -1.0;
+        let p0_ok = cand_p0_routed >= best_p0_routed;
+        let comp_ok = cand_report.completion_pct + 0.5 >= best_report.completion_pct
+            || cand_report.conflict_cells < best_report.conflict_cells;
+        let accepted = delta_e < -1.0 && p0_ok && comp_ok;
 
         rounds.push(CoOptRoundLog {
             round,
@@ -305,7 +318,7 @@ pub fn co_optimize_place_and_route(
                 }
                 SearchMode::CorridorShove => SearchMode::ReverseOrtho,
             };
-            if consecutive_rejects >= 3 {
+            if consecutive_rejects >= 5 {
                 break;
             }
         }
