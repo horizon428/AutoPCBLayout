@@ -81,6 +81,8 @@ cargo run -p autopcb-cli --release -- mcp-serve
 ```
 
 ---
+<img width="662" height="906" alt="image" src="https://github.com/user-attachments/assets/fdff5412-44d2-46f1-b7d0-4770d29801d1" />
+
 
 ## 🤝 欢迎加入开源共建！
 
