@@ -424,11 +424,182 @@ pub fn analyze_board(board: &CanonicalBoard) -> SemanticAnalysis {
         }
     }
 
-    // 4b. 2-hop chain discovery across series 2-pin passives (RF matching caps C37/C38, Crystal series R/load caps)
-    let mut two_hop_rf_passives: Vec<ComponentId> = Vec::new();
+    // 4b. Full Multi-Hop RF Feed-Chain BFS Discovery (RfModule <-> Pi-Matching Passives/Inductors <-> RfJack <-> Antenna)
+    // Ensures EVERY leg (including unnamed schematic nets like NETC37_1 / NETC37_2 / NETC38_1 / NETC38_2) and EVERY
+    // matching/test component (C37/C38/L3..L8/JP1/E1) gets supreme placement & routing priority to minimize RF length!
+    let mut rf_chain_nets: HashSet<NetId> = HashSet::new();
+    let mut rf_chain_comps: HashSet<ComponentId> = HashSet::new();
+    {
+        let mut queue: std::collections::VecDeque<ComponentId> = std::collections::VecDeque::new();
+        for &cid in &ordered_ids {
+            if matches!(
+                components[&cid].role,
+                ComponentRole::Antenna | ComponentRole::RfJack
+            ) {
+                rf_chain_comps.insert(cid);
+                queue.push_back(cid);
+            }
+        }
+        // Also seed from any net explicitly named RF_* or ANT*
+        for (&nid, cids) in &net_comps {
+            if global_gnd_nets.contains(&nid) || power_nets.contains(&nid) {
+                continue;
+            }
+            let u = board.net_name(Some(nid)).to_ascii_uppercase();
+            if u.contains("RF_") || u.contains("ANT") {
+                rf_chain_nets.insert(nid);
+                for &c in cids {
+                    if rf_chain_comps.insert(c) {
+                        queue.push_back(c);
+                    }
+                }
+            }
+        }
+        while let Some(cid) = queue.pop_front() {
+            let role = components[&cid].role;
+            // Stop expanding past active RfModule / Mcu / GeneralIc (they are chain endpoints)
+            if matches!(
+                role,
+                ComponentRole::RfModule | ComponentRole::Mcu | ComponentRole::GeneralIc
+            ) {
+                continue;
+            }
+            let Some(ns) = comp_nets.get(&cid) else {
+                continue;
+            };
+            for &nid in ns {
+                if global_gnd_nets.contains(&nid) || power_nets.contains(&nid) {
+                    continue;
+                }
+                let Some(peers) = net_comps.get(&nid) else {
+                    continue;
+                };
+                if peers.len() > 8 {
+                    continue;
+                }
+                rf_chain_nets.insert(nid);
+                for &p in peers {
+                    if p == cid {
+                        continue;
+                    }
+                    let pr = components[&p].role;
+                    let is_rf_node = matches!(
+                        pr,
+                        ComponentRole::RfModule
+                            | ComponentRole::Antenna
+                            | ComponentRole::RfJack
+                            | ComponentRole::Inductor
+                    ) || (matches!(pr, ComponentRole::Passive | ComponentRole::DecouplingCap)
+                        && components[&p].pin_count <= 2);
+                    if is_rf_node && rf_chain_comps.insert(p) {
+                        queue.push_back(p);
+                    }
+                }
+            }
+        }
+        // Also collect any 2-pin shunt passives/inductors hanging off an already-discovered RF net (e.g. L8, L4, L6, L7, L3, L5)
+        let snapshot_nets: Vec<NetId> = rf_chain_nets.iter().copied().collect();
+        for nid in snapshot_nets {
+            if let Some(peers) = net_comps.get(&nid) {
+                if peers.len() <= 8 {
+                    for &p in peers {
+                        let pr = components[&p].role;
+                        if matches!(
+                            pr,
+                            ComponentRole::Inductor
+                                | ComponentRole::Passive
+                                | ComponentRole::DecouplingCap
+                                | ComponentRole::RfJack
+                                | ComponentRole::Antenna
+                                | ComponentRole::RfModule
+                        ) {
+                            rf_chain_comps.insert(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let rf_modules: Vec<ComponentId> = ordered_ids
+        .iter()
+        .copied()
+        .filter(|id| components[id].role == ComponentRole::RfModule)
+        .collect();
+    let rf_antennas: Vec<ComponentId> = ordered_ids
+        .iter()
+        .copied()
+        .filter(|id| components[id].role == ComponentRole::Antenna)
+        .collect();
+
+    // Supreme placement attraction weights for the ENTIRE RF chain!
+    for &rf in &rf_modules {
+        for &ant in &rf_antennas {
+            affinities.push(AffinityConstraint {
+                comp_a: rf,
+                comp_b: ant,
+                weight: 75.0,
+                reason: "rf_full_chain_module_to_antenna",
+            });
+        }
+    }
+    for &nid in &rf_chain_nets {
+        if let Some(peers) = net_comps.get(&nid) {
+            if peers.len() >= 2 && peers.len() <= 8 {
+                for i in 0..peers.len() {
+                    for j in (i + 1)..peers.len() {
+                        affinities.push(AffinityConstraint {
+                            comp_a: peers[i],
+                            comp_b: peers[j],
+                            weight: 55.0,
+                            reason: "rf_full_chain_segment",
+                        });
+                    }
+                }
+            }
+        }
+    }
+    // Pull every RF matching passive & RF test jack directly between RfModule and Antenna!
+    let primary_rf_mod = rf_modules.first().copied();
+    let primary_rf_ant = rf_antennas.first().copied();
+    for &cid in &rf_chain_comps {
+        let role = components[&cid].role;
+        if matches!(
+            role,
+            ComponentRole::Passive
+                | ComponentRole::DecouplingCap
+                | ComponentRole::Inductor
+                | ComponentRole::RfJack
+        ) {
+            if let Some(c_mut) = components.get_mut(&cid) {
+                c_mut.domain = FunctionalDomain::RfAndCellular;
+                if let Some(rf) = primary_rf_mod {
+                    c_mut.parent_ic = Some(rf);
+                }
+            }
+            if let Some(rf) = primary_rf_mod {
+                affinities.push(AffinityConstraint {
+                    comp_a: cid,
+                    comp_b: rf,
+                    weight: 45.0,
+                    reason: "rf_chain_to_module",
+                });
+            }
+            if let Some(ant) = primary_rf_ant {
+                affinities.push(AffinityConstraint {
+                    comp_a: cid,
+                    comp_b: ant,
+                    weight: 48.0,
+                    reason: "rf_chain_to_antenna",
+                });
+            }
+        }
+    }
+
+    // 4b-bis. 2-hop crystal load cap / series resistor binding
     for &cid in &ordered_ids {
         let cs = &components[&cid];
-        if cs.role != ComponentRole::Passive || cs.pin_count != 2 {
+        if cs.role != ComponentRole::Passive || cs.pin_count != 2 || rf_chain_comps.contains(&cid) {
             continue;
         }
         let Some(ns) = comp_nets.get(&cid) else {
@@ -454,37 +625,6 @@ pub fn analyze_board(board: &CanonicalBoard) -> SemanticAnalysis {
                 }
             }
         }
-        let rf_mod = neighbors
-            .iter()
-            .copied()
-            .find(|p| components[p].role == ComponentRole::RfModule);
-        let ant_or_jack = neighbors
-            .iter()
-            .copied()
-            .find(|p| matches!(components[p].role, ComponentRole::Antenna | ComponentRole::RfJack));
-        if let (Some(rf), Some(ant)) = (rf_mod, ant_or_jack) {
-            affinities.push(AffinityConstraint {
-                comp_a: rf,
-                comp_b: ant,
-                weight: 18.0,
-                reason: "rf_2hop_feed_chain",
-            });
-            affinities.push(AffinityConstraint {
-                comp_a: cid,
-                comp_b: rf,
-                weight: 14.0,
-                reason: "rf_matching_to_module",
-            });
-            affinities.push(AffinityConstraint {
-                comp_a: cid,
-                comp_b: ant,
-                weight: 14.0,
-                reason: "rf_matching_to_antenna",
-            });
-            two_hop_rf_passives.push(cid);
-        }
-
-        // Crystal load cap / series resistor binding
         if let Some(xtal) = neighbors
             .iter()
             .copied()
@@ -512,11 +652,6 @@ pub fn analyze_board(board: &CanonicalBoard) -> SemanticAnalysis {
                 c_mut.parent_ic = Some(xtal);
                 c_mut.domain = FunctionalDomain::McuCore;
             }
-        }
-    }
-    for cid in two_hop_rf_passives {
-        if let Some(c_mut) = components.get_mut(&cid) {
-            c_mut.domain = FunctionalDomain::RfAndCellular;
         }
     }
 
@@ -951,8 +1086,14 @@ pub fn analyze_board(board: &CanonicalBoard) -> SemanticAnalysis {
         });
 
     // 6. Derive physics-driven per-net PriorityTier & multi-width routing rules (P0..P3)
-    let mut net_rules =
-        classify_net_rules(board, &components, &net_comps, &global_gnd_nets, &power_nets);
+    let mut net_rules = classify_net_rules(
+        board,
+        &components,
+        &net_comps,
+        &global_gnd_nets,
+        &power_nets,
+        &rf_chain_nets,
+    );
 
     // 7. Compile M3-T1 Pre-Layout Analytical Physics Constraint Pack (Hall Ch. 9 + Johnson Ch. 3/5/6/12)
     let physics = compile_board_physics(
@@ -996,6 +1137,7 @@ fn classify_net_rules(
     net_comps: &HashMap<NetId, Vec<ComponentId>>,
     global_gnd_nets: &HashSet<NetId>,
     power_nets: &HashSet<NetId>,
+    rf_chain_nets: &HashSet<NetId>,
 ) -> HashMap<NetId, NetClassRule> {
     let mut diff_names: HashSet<String> = HashSet::new();
     for dp in &board.intent.diff_pairs {
@@ -1013,7 +1155,8 @@ fn classify_net_rules(
 
         let is_pwr_net = power_nets.contains(&nid);
         let is_rf = !is_pwr_net
-            && (touches_role(ComponentRole::Antenna)
+            && (rf_chain_nets.contains(&nid)
+                || touches_role(ComponentRole::Antenna)
                 || touches_role(ComponentRole::RfJack)
                 || u.contains("RF_")
                 || u.contains("ANT"));
@@ -1056,7 +1199,7 @@ fn classify_net_rules(
                 tier: PriorityTier::P0CriticalSiRf,
                 width_um: 500,
                 top_only_preferred: true,
-                si_weight: 5.0,
+                si_weight: 16.0,
             }
         } else if is_diff {
             NetClassRule {

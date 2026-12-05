@@ -1,9 +1,29 @@
 //! GPU-accelerated 64-population hierarchical functional-block PCB placement engine (`autopcb-place`).
 
+pub mod block_aggregate;
 pub mod blocks;
+pub mod eplace;
 pub mod geometry;
+pub mod gnn_surrogate;
 pub mod gpu_evo;
 pub mod legalize;
+pub mod qd_archive;
+pub mod rf_macro;
+pub mod rudy;
+pub mod thermal_adjoint;
+
+pub use block_aggregate::{
+    aggregate_blocks_two_level, BlockAggregationReport, BlockAggregationResult, BlockCoreSummary,
+};
+
+pub use gnn_surrogate::{
+    BipartitePcbGraph, CoOptGnnSummary, GnnGraphEmbedding, GnnPrediction, GnnRoutabilityEncoder,
+    OnlineGnnSurrogate, PlacementGnnSummary,
+};
+pub use qd_archive::{
+    das_dennis_reference_directions, fast_non_dominated_sort, nsga3_select, MapElitesArchive,
+    MapElitesInsertOutcome, Nsga3Selection, ParetoPlacementEntry, PlacementQdSummary,
+};
 
 use autopcb_ir::{CanonicalBoard, ComponentId, NetId};
 use autopcb_semantic::{
@@ -82,6 +102,18 @@ pub struct PlacementReport {
     pub rf_to_antenna_mm: Option<f64>,
     pub top_utilization_pct: f64,
     pub bottom_utilization_pct: f64,
+    #[serde(default)]
+    pub rudy_overflow_mm2: f64,
+    #[serde(default)]
+    pub rudy_peak_ratio: f64,
+    #[serde(default)]
+    pub peak_temp_c: f64,
+    #[serde(default)]
+    pub crystal_temp_c: f64,
+    #[serde(default)]
+    pub qd_archive: Option<PlacementQdSummary>,
+    #[serde(default)]
+    pub gnn_surrogate: Option<PlacementGnnSummary>,
     pub elapsed_ms: f64,
     pub top_candidates: Vec<CandidateSummary>,
     pub domain_counts: Vec<DomainCountSummary>,
@@ -112,10 +144,16 @@ pub struct DomainCountSummary {
     pub count: usize,
 }
 
-/// Output of `auto_place_board`: the best placed `CanonicalBoard`, semantic profile, and telemetry report.
+/// Output of `auto_place_board`: the best placed `CanonicalBoard`, semantic profile,
+/// diverse NSGA-III Pareto frontier boards, and telemetry report.
 #[derive(Clone, Debug)]
 pub struct PlacementResult {
     pub board: CanonicalBoard,
+    /// Best Legacy GPU-Evo + Block Legalizer board (`pop_index < 10_000`) for before/after visual comparison against ePlace.
+    pub legacy_best_board: Option<CanonicalBoard>,
+    /// Up to 4 maximally diverse NSGA-III Pareto-optimal placement boards (`(archetype_label, board)`),
+    /// starting with the primary champion (`Primary-Balanced`).
+    pub pareto_boards: Vec<(String, CanonicalBoard)>,
     pub semantics: SemanticAnalysis,
     pub report: PlacementReport,
 }
@@ -232,6 +270,39 @@ pub fn auto_place_board(
         })
         .collect();
 
+    // M4-1: Run 16 parallel ePlace 2D-DCT Electrostatic + Pin-Exact (x, y, theta) Differentiable
+    // Continuous Placement + Minimum-Displacement Legalizer trajectories head-to-head against Legacy!
+    let eplace_seed_k = pre_scores.len().min(16);
+    let eplace_seeds: Vec<(usize, &[GpuCompState])> = pre_scores[..eplace_seed_k]
+        .iter()
+        .map(|&(p_idx, _)| (p_idx, &evolved[p_idx * n..(p_idx + 1) * n]))
+        .collect();
+    let eplace_iters = if config.iterations >= 2000 { 280 } else { 140 };
+    let eplace_cands = eplace::run_eplace_candidates(
+        &eplace_seeds,
+        &metas,
+        &net_si_weights,
+        &poly,
+        &edge_offsets,
+        &edges,
+        config.edge_margin_mm,
+        config.component_gap_mm,
+        dual_side,
+        eplace_iters,
+    );
+
+    let best_legacy_pin = legalized
+        .iter()
+        .filter(|c| c.overlap_count + c.out_of_bounds_count + c.polygon_oob_count == 0)
+        .map(|c| c.pin_hpwl_mm)
+        .fold(f64::INFINITY, f64::min);
+    let best_eplace_pin = eplace_cands
+        .iter()
+        .filter(|c| c.overlap_count + c.out_of_bounds_count + c.polygon_oob_count == 0)
+        .map(|c| c.pin_hpwl_mm)
+        .fold(f64::INFINITY, f64::min);
+    legalized.extend(eplace_cands);
+
     // Pareto selection:
     // 1. 0 overlaps + 0 polygon OOB first
     // 2. Maximum edge-flushed connectors
@@ -245,15 +316,255 @@ pub fn auto_place_board(
             .cmp(&viol_b)
             .then_with(|| miss_edge_a.cmp(&miss_edge_b))
             .then_with(|| {
-                let score_a = a.pin_hpwl_mm - a.passive_alignment_pct * 4.0;
-                let score_b = b.pin_hpwl_mm - b.passive_alignment_pct * 4.0;
+                // M4-3 + M5-3 Multi-Physics Pareto objective:
+                // Pin HPWL + SI/RF Weighted HPWL + RUDY congestion overflow + 2.5D Thermal hotspot/crystal isolation!
+                let score_a = a.pin_hpwl_mm
+                    + a.weighted_hpwl_mm * 0.04
+                    + a.rudy_overflow_mm2 * 2.4
+                    + (a.peak_temp_c - 38.0).max(0.0) * 1.4
+                    + (a.crystal_temp_c - 32.0).max(0.0) * 2.0
+                    - a.passive_alignment_pct * 0.45;
+                let score_b = b.pin_hpwl_mm
+                    + b.weighted_hpwl_mm * 0.04
+                    + b.rudy_overflow_mm2 * 2.4
+                    + (b.peak_temp_c - 38.0).max(0.0) * 1.4
+                    + (b.crystal_temp_c - 32.0).max(0.0) * 2.0
+                    - b.passive_alignment_pct * 0.45;
                 score_a.total_cmp(&score_b)
             })
     });
 
     let best = &legalized[0];
-    let mut placed_board = input_board.clone();
-    apply_placement_to_board(&mut placed_board, &semantics.ordered_ids, best);
+    let best_viol = best.overlap_count + best.out_of_bounds_count + best.polygon_oob_count;
+    let best_miss_edge = best
+        .edge_connectors_total
+        .saturating_sub(best.edge_connectors_flushed);
+
+    // M6-1: MAP-Elites Behavioral Grid + Exact 4D NSGA-III Non-Dominated Sorting & Niching
+    // Operates across all feasible (minimum-violation, best edge-flush) candidates so Co-Opt
+    // receives genuinely diverse multi-physics Pareto archetypes instead of collapsing to 1 scalar!
+    let feasible_indices: Vec<usize> = legalized
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            let v = c.overlap_count + c.out_of_bounds_count + c.polygon_oob_count;
+            let me = c
+                .edge_connectors_total
+                .saturating_sub(c.edge_connectors_flushed);
+            v == best_viol && me == best_miss_edge
+        })
+        .map(|(i, _)| i)
+        .collect();
+
+    let objectives_4d: Vec<[f64; 4]> = feasible_indices
+        .iter()
+        .map(|&idx| {
+            let c = &legalized[idx];
+            [
+                c.pin_hpwl_mm,
+                c.rudy_overflow_mm2 + c.rudy_peak_ratio * 15.0,
+                c.peak_temp_c * 0.55 + c.crystal_temp_c * 0.85,
+                c.weighted_hpwl_mm,
+            ]
+        })
+        .collect();
+
+    let nsga3 = nsga3_select::<4>(&objectives_4d, 8, 3);
+
+    // Build 4x4x3 (48-niche) MAP-Elites Behavioral Grid over [Pin HPWL, RUDY Congestion, Thermal]
+    let mut bd_min = [f64::INFINITY; 3];
+    let mut bd_max = [f64::NEG_INFINITY; 3];
+    for obj in &objectives_4d {
+        for d in 0..3 {
+            bd_min[d] = bd_min[d].min(obj[d]);
+            bd_max[d] = bd_max[d].max(obj[d]);
+        }
+    }
+    for d in 0..3 {
+        if !bd_min[d].is_finite() {
+            bd_min[d] = 0.0;
+            bd_max[d] = 1.0;
+        } else if (bd_max[d] - bd_min[d]).abs() < 1e-6 {
+            bd_max[d] = bd_min[d] + 1.0;
+        }
+    }
+    let composite_scores: Vec<f64> = feasible_indices
+        .iter()
+        .map(|&idx| {
+            let c = &legalized[idx];
+            c.pin_hpwl_mm
+                + c.weighted_hpwl_mm * 0.04
+                + c.rudy_overflow_mm2 * 2.4
+                + (c.peak_temp_c - 38.0).max(0.0) * 1.4
+                + (c.crystal_temp_c - 32.0).max(0.0) * 2.0
+                - c.passive_alignment_pct * 0.45
+        })
+        .collect();
+    let best_comp_score = composite_scores
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min)
+        .max(1.0);
+    let mut me_archive = MapElitesArchive::<usize, 3>::new([4, 4, 3], bd_min, bd_max);
+    for (local_i, &leg_idx) in feasible_indices.iter().enumerate() {
+        let obj = objectives_4d[local_i];
+        // Normalized positive fitness in (0, 100]: 100.0 for best composite score
+        let fitness = (100.0 * best_comp_score / composite_scores[local_i].max(1.0)).clamp(1.0, 100.0);
+        me_archive.insert([obj[0], obj[1], obj[2]], fitness, leg_idx);
+    }
+
+    // M6-2: Score all feasible placement candidates in parallel with the pure-Rust 2-layer
+    // Bipartite GNN Routability Surrogate (< 1.5 ms/board) to identify `"GNN-MaxRoutability"`!
+    let gnn_t0 = Instant::now();
+    let cached_rudy_nets = rudy::build_rudy_nets(&metas, &net_si_weights);
+    let gnn_embeddings: Vec<GnnGraphEmbedding> = feasible_indices
+        .par_iter()
+        .map(|&idx| {
+            let g = BipartitePcbGraph::from_legalized(
+                &legalized[idx].comps,
+                &metas,
+                &net_si_weights,
+                board_w as f64,
+                board_h as f64,
+                Some(&cached_rudy_nets),
+            );
+            GnnRoutabilityEncoder::encode(&g)
+        })
+        .collect();
+    let gnn_total_us = gnn_t0.elapsed().as_secs_f64() * 1_000_000.0;
+    let avg_gnn_us = gnn_total_us / (gnn_embeddings.len().max(1) as f64);
+    let best_gnn_local: Option<usize> = gnn_embeddings
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.zero_shot_routability.total_cmp(&b.zero_shot_routability))
+        .map(|(i, _)| i);
+    let best_gnn_score = best_gnn_local
+        .map(|i| gnn_embeddings[i].zero_shot_routability)
+        .unwrap_or(0.0);
+    let chosen_gnn = feasible_indices
+        .iter()
+        .position(|&idx| idx == 0)
+        .and_then(|pos| gnn_embeddings.get(pos))
+        .copied()
+        .unwrap_or_default();
+    let gnn_summary = PlacementGnnSummary {
+        candidates_scored: gnn_embeddings.len(),
+        best_routability_score: best_gnn_score,
+        chosen_routability_score: chosen_gnn.zero_shot_routability,
+        chosen_fine_pitch_choke: chosen_gnn.fine_pitch_choke,
+        chosen_p0_congestion_risk: chosen_gnn.p0_congestion_risk,
+        chosen_mean_net_blockage: chosen_gnn.mean_net_blockage,
+        avg_inference_us: avg_gnn_us,
+    };
+
+    // Collect up to 4 maximally diverse NSGA-III + GNN Pareto placement archetypes for downstream Co-Opt!
+    let mut selected_archetypes: Vec<(String, usize)> = Vec::new();
+    let mut seen_pops: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    seen_pops.insert(best.pop_index);
+    selected_archetypes.push(("Primary-Balanced".into(), 0));
+
+    let named_slots: [(&str, Option<usize>); 6] = [
+        ("GNN-MaxRoutability", best_gnn_local),
+        ("Pareto-MinRUDY", nsga3.axis_extremes[1]),
+        ("Pareto-MinThermal", nsga3.axis_extremes[2]),
+        ("Pareto-MinHPWL", nsga3.axis_extremes[0]),
+        ("Pareto-Knee", nsga3.knee_index),
+        ("Pareto-MinSI", nsga3.axis_extremes[3]),
+    ];
+    for (label, maybe_local) in named_slots {
+        if selected_archetypes.len() >= 4 {
+            break;
+        }
+        if let Some(local_i) = maybe_local {
+            let leg_idx = feasible_indices[local_i];
+            if seen_pops.insert(legalized[leg_idx].pop_index) {
+                selected_archetypes.push((label.into(), leg_idx));
+            }
+        }
+    }
+    for &local_i in &nsga3.selected {
+        if selected_archetypes.len() >= 4 {
+            break;
+        }
+        let leg_idx = feasible_indices[local_i];
+        if seen_pops.insert(legalized[leg_idx].pop_index) {
+            selected_archetypes.push((format!("NSGA3-Niche#{}", nsga3.associated_ref[local_i]), leg_idx));
+        }
+    }
+
+    let mut pareto_boards: Vec<(String, CanonicalBoard)> = Vec::with_capacity(selected_archetypes.len());
+    let mut pareto_frontier: Vec<ParetoPlacementEntry> = Vec::new();
+    let mut seen_report_pops: std::collections::HashSet<usize> = std::collections::HashSet::new();
+
+    for (label, leg_idx) in &selected_archetypes {
+        let cand = &legalized[*leg_idx];
+        let mut b = input_board.clone();
+        apply_placement_to_board(&mut b, &semantics.ordered_ids, cand);
+        pareto_boards.push((label.clone(), b));
+        seen_report_pops.insert(cand.pop_index);
+        pareto_frontier.push(ParetoPlacementEntry {
+            archetype: label.clone(),
+            pop_index: cand.pop_index,
+            pin_hpwl_mm: cand.pin_hpwl_mm,
+            weighted_hpwl_mm: cand.weighted_hpwl_mm,
+            rudy_overflow_mm2: cand.rudy_overflow_mm2,
+            rudy_peak_ratio: cand.rudy_peak_ratio,
+            peak_temp_c: cand.peak_temp_c,
+            crystal_temp_c: cand.crystal_temp_c,
+            passive_alignment_pct: cand.passive_alignment_pct,
+        });
+    }
+    // Include up to 8 total NSGA-III Pareto frontier entries in the JSON telemetry report
+    for &local_i in &nsga3.selected {
+        if pareto_frontier.len() >= 8 {
+            break;
+        }
+        let cand = &legalized[feasible_indices[local_i]];
+        if seen_report_pops.insert(cand.pop_index) {
+            pareto_frontier.push(ParetoPlacementEntry {
+                archetype: format!("NSGA3-F0-R{}", nsga3.associated_ref[local_i]),
+                pop_index: cand.pop_index,
+                pin_hpwl_mm: cand.pin_hpwl_mm,
+                weighted_hpwl_mm: cand.weighted_hpwl_mm,
+                rudy_overflow_mm2: cand.rudy_overflow_mm2,
+                rudy_peak_ratio: cand.rudy_peak_ratio,
+                peak_temp_c: cand.peak_temp_c,
+                crystal_temp_c: cand.crystal_temp_c,
+                passive_alignment_pct: cand.passive_alignment_pct,
+            });
+        }
+    }
+
+    let qd_summary = PlacementQdSummary {
+        pareto_front_size: nsga3.pareto_front.len(),
+        nsga3_selected_count: nsga3.selected.len(),
+        map_elites_occupied: me_archive.occupied_cells(),
+        map_elites_total: me_archive.total_cells(),
+        map_elites_coverage_pct: me_archive.coverage_pct(),
+        qd_score: me_archive.qd_score(),
+        pareto_frontier,
+    };
+
+    let eplace_won = best.pop_index >= 10_000;
+    let backend_used = if eplace_won {
+        format!(
+            "{backend_used} + ePlace-2D-DCT-PinExact + NSGA3-MAPElites + GNN-Surrogate (pin={:.1}mm vs legacy={:.1}mm, F0={}, GNN={:.1})",
+            best_eplace_pin, best_legacy_pin, qd_summary.pareto_front_size, gnn_summary.best_routability_score
+        )
+    } else {
+        format!(
+            "{backend_used} + NSGA3-MAPElites + GNN-Surrogate (legacy={:.1}mm vs ePlace={:.1}mm, F0={}, GNN={:.1})",
+            best_legacy_pin, best_eplace_pin, qd_summary.pareto_front_size, gnn_summary.best_routability_score
+        )
+    };
+    let placed_board = pareto_boards
+        .first()
+        .map(|(_, b)| b.clone())
+        .unwrap_or_else(|| {
+            let mut b = input_board.clone();
+            apply_placement_to_board(&mut b, &semantics.ordered_ids, best);
+            b
+        });
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -329,19 +640,174 @@ pub fn auto_place_board(
         rf_to_antenna_mm: best.rf_to_antenna_mm,
         top_utilization_pct: best.top_utilization * 100.0,
         bottom_utilization_pct: best.bottom_utilization * 100.0,
+        rudy_overflow_mm2: best.rudy_overflow_mm2,
+        rudy_peak_ratio: best.rudy_peak_ratio,
+        peak_temp_c: best.peak_temp_c,
+        crystal_temp_c: best.crystal_temp_c,
+        qd_archive: Some(qd_summary),
+        gnn_surrogate: Some(gnn_summary),
         elapsed_ms,
         top_candidates,
         domain_counts,
     };
 
+    let legacy_best_board = legalized
+        .iter()
+        .find(|c| c.pop_index < 10_000)
+        .map(|cand| {
+            let mut b = input_board.clone();
+            apply_placement_to_board(&mut b, &semantics.ordered_ids, cand);
+            b
+        });
+
     Ok(PlacementResult {
         board: placed_board,
+        legacy_best_board,
+        pareto_boards,
         semantics,
         report,
     })
 }
 
-fn build_placement_metas(
+/// Runs `02_place_legacy_gpu` (GPU multi-pop evolution + legacy block legalization) followed
+/// directly by **Two-Level Core Recognition + Pin-Direction Placement + Intra-Block Push-and-Shove
+/// Aggregation**, then STOPS immediately without running ePlace, Co-Opt, or Routing.
+///
+/// Returns `(legacy_02_board, aggregated_02b_board, block_agg_report)`.
+pub fn auto_place_two_level_block_aggregate(
+    input_board: &CanonicalBoard,
+    config: PlaceConfig,
+) -> Result<(CanonicalBoard, CanonicalBoard, BlockAggregationReport), PlaceError> {
+    let poly = BoardPolygon::from_board(input_board).ok_or(PlaceError::MissingOutline)?;
+    if input_board.components.is_empty() {
+        return Err(PlaceError::NoComponents);
+    }
+
+    let board_w = poly.width;
+    let board_h = poly.height;
+    let semantics = analyze_board(input_board);
+    let n = semantics.ordered_ids.len();
+    let pop_count = config.population_count.max(1);
+    let dual_side = config
+        .allow_dual_side
+        .unwrap_or(semantics.recommend_dual_side);
+
+    let id_to_idx: HashMap<ComponentId, usize> = semantics
+        .ordered_ids
+        .iter()
+        .enumerate()
+        .map(|(i, &id)| (id, i))
+        .collect();
+
+    let (metas, net_si_weights) = build_placement_metas(input_board, &semantics, &id_to_idx);
+    let hub_idx = semantics
+        .hub_component
+        .and_then(|cid| id_to_idx.get(&cid).copied());
+    let dense_blocks: Vec<DenseFunctionalBlock> = semantics
+        .blocks
+        .iter()
+        .filter_map(|b| {
+            let anchor_idx = *id_to_idx.get(&b.anchor)?;
+            let member_indices: Vec<usize> = b
+                .members
+                .iter()
+                .filter_map(|m| id_to_idx.get(m).copied())
+                .collect();
+            Some(DenseFunctionalBlock {
+                id: b.id,
+                anchor_idx,
+                member_indices,
+                total_area_mm2: b.total_area_mm2,
+                priority_tier: b.priority_tier,
+            })
+        })
+        .collect();
+
+    let (edge_offsets, edges) = build_csr_graph(input_board, &semantics, &id_to_idx);
+    let initial_states = seed_populations(
+        &semantics,
+        &poly,
+        pop_count as usize,
+        config.edge_margin_mm,
+        dual_side,
+    );
+    let (evolved, _backend_used) = evolve_populations(
+        &initial_states,
+        &edge_offsets,
+        &edges,
+        pop_count,
+        n as u32,
+        board_w,
+        board_h,
+        config.edge_margin_mm,
+        config.component_gap_mm,
+        config.iterations,
+        config.prefer_gpu,
+    );
+
+    let mut pre_scores: Vec<(usize, f64)> = (0..(pop_count as usize))
+        .into_par_iter()
+        .map(|p| {
+            let slice = &evolved[p * n..(p + 1) * n];
+            let s = quick_raw_score(slice, &edge_offsets, &edges, config.component_gap_mm);
+            (p, s)
+        })
+        .collect();
+    pre_scores.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let top_k = pre_scores.len().min(24);
+
+    let mut legalized: Vec<LegalizedCandidate> = pre_scores[..top_k]
+        .par_iter()
+        .map(|&(p_idx, _)| {
+            let slice = &evolved[p_idx * n..(p_idx + 1) * n];
+            legalize_population(
+                p_idx,
+                slice,
+                &metas,
+                &dense_blocks,
+                hub_idx,
+                &net_si_weights,
+                &poly,
+                &edge_offsets,
+                &edges,
+                config.edge_margin_mm,
+                config.component_gap_mm,
+                dual_side,
+            )
+        })
+        .collect();
+
+    legalized.sort_by(|a, b| {
+        let viol_a = a.overlap_count + a.out_of_bounds_count + a.polygon_oob_count;
+        let viol_b = b.overlap_count + b.out_of_bounds_count + b.polygon_oob_count;
+        let miss_edge_a = a.edge_connectors_total.saturating_sub(a.edge_connectors_flushed);
+        let miss_edge_b = b.edge_connectors_total.saturating_sub(b.edge_connectors_flushed);
+        viol_a
+            .cmp(&viol_b)
+            .then_with(|| miss_edge_a.cmp(&miss_edge_b))
+            .then_with(|| a.pin_hpwl_mm.total_cmp(&b.pin_hpwl_mm))
+    });
+
+    let best_legacy = &legalized[0];
+    let mut legacy_board = input_board.clone();
+    apply_placement_to_board(&mut legacy_board, &semantics.ordered_ids, best_legacy);
+
+    let agg = aggregate_blocks_two_level(
+        input_board,
+        &semantics,
+        best_legacy,
+        &metas,
+        &dense_blocks,
+        &net_si_weights,
+        &poly,
+        config.edge_margin_mm,
+        config.component_gap_mm,
+    );
+
+    Ok((legacy_board, agg.board, agg.report))
+}
+
+pub(crate) fn build_placement_metas(
     board: &CanonicalBoard,
     semantics: &SemanticAnalysis,
     id_to_idx: &HashMap<ComponentId, usize>,
@@ -441,6 +907,7 @@ fn build_placement_metas(
                 occupies_both_sides: cs.occupies_both_sides,
                 bottom_side_friendly: cs.bottom_side_friendly,
                 hard_edge_flush,
+                power_dissipation_mw: comp.power_dissipation_mw.map(f64::from),
                 local_pads,
                 local_opp_keepouts,
             }

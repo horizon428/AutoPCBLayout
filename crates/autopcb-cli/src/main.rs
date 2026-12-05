@@ -7,8 +7,10 @@ use autopcb_backend_wgpu::WgpuBackend;
 use autopcb_compute::{BackendKind, ComputeBackend, ComputeRouter, RoutingPolicy};
 use autopcb_io::{import_auto, BoardExporter, EproAdapter, FabBundle, KiCadAdapter};
 use autopcb_ir::{CanonicalBoard, CircuitIntentIR, FabProfile, ReviewReport};
-use autopcb_place::{auto_place_board, PlaceConfig};
-use autopcb_route::{co_optimize_board, route_board, CoOptConfig, RouteConfig};
+use autopcb_place::{auto_place_board, auto_place_two_level_block_aggregate, PlaceConfig};
+use autopcb_route::{
+    co_optimize_board, co_optimize_from_pareto_seeds, route_board, CoOptConfig, RouteConfig,
+};
 use autopcb_semantic::analyze_board;
 use autopcb_verify::{verify_board, VerifyOptions};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -79,6 +81,9 @@ enum Commands {
         /// Manufacturing profile used when `--verify` is set (`jlcpcb_2l`, `jlcpcb_4l`, `huaqiu_2l`).
         #[arg(long, default_value = "jlcpcb_2l")]
         profile: String,
+        /// Stop immediately after `02_place_legacy_gpu` + Two-Level Core Recognition + Pin-Direction Intra-Block Push-and-Shove Aggregation (skip ePlace/routing).
+        #[arg(long)]
+        stop_at_block_agg: bool,
     },
     /// Run M2 PathFinder 45° auto-routing (+ optional Place/Route Co-Optimization & GND Pour/Stitching).
     Route {
@@ -125,6 +130,9 @@ enum Commands {
         /// Consecutive non-improving rounds before co-opt early stopping.
         #[arg(long, default_value_t = 36)]
         co_opt_patience: u32,
+        /// Dump ordered intermediate CanonicalBoard JSON snapshots (`out_dir/stages/01..10.json`) for visual before/after inspection.
+        #[arg(long)]
+        dump_stages: bool,
     },
     /// Run full M0 verification (GPU/CPU DRC, 2.5D thermal/IR-drop, SI/RF CPWG & split-plane).
     Verify {
@@ -293,6 +301,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             cpu_only,
             verify,
             profile,
+            stop_at_block_agg,
         } => {
             let board = import_auto(&input)?;
             let allow_dual_side = if single_side {
@@ -309,6 +318,46 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 prefer_gpu: !cpu_only,
                 ..PlaceConfig::default()
             };
+
+            if stop_at_block_agg {
+                let (legacy_board, agg_board, agg_report) =
+                    auto_place_two_level_block_aggregate(&board, cfg)?;
+                fs::create_dir_all(&out_dir)?;
+
+                let kicad_path = out_dir.join("block_aggregated.kicad_pcb");
+                let epro_path = out_dir.join("block_aggregated.epro");
+                KiCadAdapter.export(&agg_board, &kicad_path)?;
+                EproAdapter.export(&agg_board, &epro_path)?;
+                fs::write(
+                    out_dir.join("02_legacy_before.json"),
+                    serde_json::to_string(&legacy_board)?,
+                )?;
+                fs::write(
+                    out_dir.join("02b_block_aggregated.json"),
+                    serde_json::to_string(&agg_board)?,
+                )?;
+                let rep_path = out_dir.join("block_agg_report.json");
+                fs::write(&rep_path, serde_json::to_string_pretty(&agg_report)?)?;
+
+                eprintln!(
+                    "Two-Level Super-Block Aggregation complete (STOPPED before ePlace/Routing) | Board Core: {} ({} nets) | Blocks: {} (rigid={}) | Aggregated: {} (pin-aligned={}, intra-shove={}, inter-block-shove={}) | Pin-HPWL: {:.1} -> {:.1} mm | Intra-Block HPWL: {:.1} -> {:.1} mm | Overlaps={}",
+                    agg_report.board_core_designator,
+                    agg_report.board_core_signal_nets,
+                    agg_report.functional_block_count,
+                    agg_report.rigid_superblocks_placed,
+                    agg_report.total_members_aggregated,
+                    agg_report.total_pin_aligned,
+                    agg_report.total_intra_shove_displacements,
+                    agg_report.total_inter_block_shoves,
+                    agg_report.before_pin_hpwl_mm,
+                    agg_report.after_pin_hpwl_mm,
+                    agg_report.before_intra_block_hpwl_mm,
+                    agg_report.after_intra_block_hpwl_mm,
+                    agg_report.overlap_count,
+                );
+                println!("{}", serde_json::to_string_pretty(&agg_report)?);
+                return Ok(ExitCode::SUCCESS);
+            }
 
             let placed = auto_place_board(&board, cfg)?;
             fs::create_dir_all(&out_dir)?;
@@ -426,6 +475,8 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     total_traces_shoved: res.report.traces_shoved,
                     total_traces_glossed: res.report.traces_glossed,
                     total_bends_removed: res.report.bends_removed,
+                    qd_archive: None,
+                    gnn_surrogate: None,
                     rounds: vec![],
                     final_si: autopcb_route::BoardSiMetrics::default(),
                     final_route: res.report,
@@ -508,10 +559,19 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             place_iters,
             co_opt_rounds,
             co_opt_patience,
+            dump_stages,
         } => {
             let t0 = Instant::now();
             let board = import_auto(&input)?;
             fs::create_dir_all(&out_dir)?;
+            let stages_dir = out_dir.join("stages");
+            if dump_stages {
+                fs::create_dir_all(&stages_dir)?;
+                fs::write(
+                    stages_dir.join("01_input_raw.json"),
+                    serde_json::to_string(&board)?,
+                )?;
+            }
 
             // Stage 1: M1.8 Hierarchical Functional-Block GPU Placement
             let place_cfg = PlaceConfig {
@@ -524,18 +584,43 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 out_dir.join("placement_report.json"),
                 serde_json::to_string_pretty(&placed.report)?,
             )?;
+            if dump_stages {
+                if let Some(ref leg_b) = placed.legacy_best_board {
+                    fs::write(
+                        stages_dir.join("02_place_legacy_gpu.json"),
+                        serde_json::to_string(leg_b)?,
+                    )?;
+                }
+                fs::write(
+                    stages_dir.join("03_place_eplace_primary.json"),
+                    serde_json::to_string(&placed.board)?,
+                )?;
+            }
 
-            // Stage 2: M2 PathFinder 45° Auto-Routing + Place/Route Co-Optimization + GND Pour & Stitching
+            // Stage 2: M2 PathFinder 45° Auto-Routing + M6-1/M6-2 Multi-Seed QD + GNN-RLS Co-Opt
             let co_cfg = CoOptConfig {
                 max_rounds: co_opt_rounds,
                 patience: co_opt_patience,
+                capture_stage_snapshots: dump_stages,
                 ..CoOptConfig::default()
             };
-            let routed = co_optimize_board(&placed.board, RouteConfig::default(), co_cfg)?;
+            let routed = if placed.pareto_boards.len() > 1 {
+                co_optimize_from_pareto_seeds(&placed.pareto_boards, RouteConfig::default(), co_cfg)?
+            } else {
+                co_optimize_board(&placed.board, RouteConfig::default(), co_cfg)?
+            };
             fs::write(
                 out_dir.join("route_report.json"),
                 serde_json::to_string_pretty(&routed.report)?,
             )?;
+            if dump_stages {
+                for (name, snap) in &routed.stage_snapshots {
+                    fs::write(
+                        stages_dir.join(format!("{name}.json")),
+                        serde_json::to_string(snap)?,
+                    )?;
+                }
+            }
 
             // Stage 3: M0 GPU/CPU Physical Verification
             let fab_profile = parse_profile(&profile)?;
@@ -554,6 +639,12 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 out_dir.join("review_report.json"),
                 serde_json::to_string_pretty(&vres.report)?,
             )?;
+            if dump_stages {
+                fs::write(
+                    stages_dir.join("10_final_verified.json"),
+                    serde_json::to_string(&routed.board)?,
+                )?;
+            }
 
             let kicad_path = out_dir.join("compiled.kicad_pcb");
             let epro_path = out_dir.join("compiled.epro");

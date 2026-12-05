@@ -3,7 +3,9 @@ use crate::{build_router, inspect_board_json, parse_profile, BackendArg};
 use autopcb_io::{import_auto, BoardExporter, EproAdapter, FabBundle, KiCadAdapter};
 use autopcb_ir::{CircuitIntentIR, ReviewReport};
 use autopcb_place::{auto_place_board, PlaceConfig};
-use autopcb_route::{co_optimize_board, CoOptConfig, RouteConfig};
+use autopcb_route::{
+    co_optimize_board, co_optimize_from_pareto_seeds, CoOptConfig, RouteConfig,
+};
 use autopcb_semantic::{analyze_board, PriorityTier};
 use autopcb_verify::{verify_board, VerifyOptions};
 use serde_json::{json, Value};
@@ -384,11 +386,19 @@ fn dispatch_tool(name: &str, args: &Value, compact: bool) -> Result<(Value, usiz
             }
             let placed =
                 auto_place_board(&board, PlaceConfig::default()).map_err(|e| e.to_string())?;
-            let routed = co_optimize_board(
-                &placed.board,
-                RouteConfig::default(),
-                CoOptConfig::default(),
-            )
+            let routed = if placed.pareto_boards.len() > 1 {
+                co_optimize_from_pareto_seeds(
+                    &placed.pareto_boards,
+                    RouteConfig::default(),
+                    CoOptConfig::default(),
+                )
+            } else {
+                co_optimize_board(
+                    &placed.board,
+                    RouteConfig::default(),
+                    CoOptConfig::default(),
+                )
+            }
             .map_err(|e| e.to_string())?;
             let router = build_router(BackendArg::Auto);
             let vres = verify_board(

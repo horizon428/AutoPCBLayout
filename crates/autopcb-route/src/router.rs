@@ -1,12 +1,15 @@
 //! PathFinder Negotiated Congestion 8-direction 45° A* Multi-Pin Router,
 //! Collinear Segment Simplifier, Dual-Side GND Pour & Return-Path Stitching Vias.
 
+use crate::cdt_rubberband::{rescue_and_rubberband_board, UnroutedPairSpec};
 use crate::diff_meander::{
     detect_differential_pairs, diff_companion_step_cost, match_differential_pairs_in_place,
 };
 use crate::em_fields::EmFieldGrid;
+use crate::gpu_wavefront::{gpu_wavefront_adapter_name, solve_wavefront_batch_gpu, GpuWaveQuery};
 use crate::grid::{GridPt, RoutingGrid, OWNER_FREE, OWNER_HARD_BLOCK};
 use crate::legalize_copper::legalize_routed_copper;
+use crate::mcf_escape::{plan_residual_mcf_escapes, EscapePinInput};
 use crate::post_emc::harden_post_route_emc_and_silkscreen;
 use crate::topology::{synthesize_net_topology, SignalTopologyKind};
 use autopcb_geom::{Nm, Point2, PolygonWithHoles, Segment2};
@@ -34,6 +37,9 @@ pub struct RouteConfig {
     pub enable_shove_and_gloss: bool,
     pub legalize_copper_drc: bool,
     pub max_astar_expansions: usize,
+    pub use_gpu_wavefront: bool,
+    pub use_mcf_escape: bool,
+    pub enable_cdt_gridless_rescue: bool,
 }
 
 impl Default for RouteConfig {
@@ -50,6 +56,9 @@ impl Default for RouteConfig {
             enable_shove_and_gloss: true,
             legalize_copper_drc: true,
             max_astar_expansions: 56_000,
+            use_gpu_wavefront: true,
+            use_mcf_escape: true,
+            enable_cdt_gridless_rescue: true,
         }
     }
 }
@@ -142,6 +151,22 @@ pub struct RouteReport {
     #[serde(default)]
     pub silkscreen_clipped: usize,
     #[serde(default)]
+    pub gpu_wavefront_backend: Option<String>,
+    #[serde(default)]
+    pub gpu_wavefront_queries: usize,
+    #[serde(default)]
+    pub mcf_escaped_pins: usize,
+    #[serde(default)]
+    pub mcf_escaped_vias: usize,
+    #[serde(default)]
+    pub cdt_rescued_connections: usize,
+    #[serde(default)]
+    pub cdt_vias_added: usize,
+    #[serde(default)]
+    pub cdt_rubberband_bends_removed: usize,
+    #[serde(default)]
+    pub cdt_wire_saved_mm: f64,
+    #[serde(default)]
     pub width_tier_stats: Vec<WidthTierStat>,
     #[serde(default)]
     pub priority_tier_stats: Vec<PriorityTierStat>,
@@ -166,11 +191,13 @@ struct RoutedNet {
     victim_sensitivity: f32,
     pad_ids: Vec<PadId>,
     entries: Vec<GridPt>,
+    /// M5-1 Exact Min-Cost Flow pre-routed fine-pitch escape stubs per pin (empty if standard pad).
+    escape_stubs: Vec<Vec<GridPt>>,
     /// MST connection pairs `(i, j)` indexing `entries` / `pad_ids`.
     mst_pairs: Vec<(usize, usize)>,
     /// Routed grid paths per MST pair (`None` if unrouted).
     paths: Vec<Option<Vec<GridPt>>>,
-    /// If true for pair `pi`, that tight branch automatically necked down to `200um`/`150um` to squeeze through pads.
+    /// If true for pair `pi`, that tight branch automatically necked down (`300+ -> 200um`, `200 -> 150um`).
     pair_necked: Vec<bool>,
     /// Exact `(cell_idx, half_width_um)` pairs marked in `grid.dyn_occ` by this net.
     claimed_cells: Vec<(usize, u16)>,
@@ -180,6 +207,26 @@ struct RoutedNet {
     core_cells: HashSet<usize>,
     /// Via locations `(gx, gy)` used by this net.
     vias: Vec<(u16, u16)>,
+}
+
+impl RoutedNet {
+    #[inline]
+    fn necked_width_um(&self) -> u16 {
+        if self.width_um >= 300 {
+            160
+        } else {
+            150
+        }
+    }
+
+    #[inline]
+    fn branch_width_um(&self, pi: usize) -> u16 {
+        if self.pair_necked[pi] {
+            self.width_um.min(self.necked_width_um())
+        } else {
+            self.width_um
+        }
+    }
 }
 
 /// Compact per-net electromagnetic & priority parameters passed into A*.
@@ -222,6 +269,18 @@ pub fn route_board_in_place(
     board: &mut CanonicalBoard,
     semantics: &SemanticAnalysis,
     config: RouteConfig,
+) -> Option<(RouteReport, Vec<NetRouteMetric>)> {
+    route_board_in_place_with_snapshots(board, semantics, config, None)
+}
+
+/// Same as `route_board_in_place`, optionally capturing intermediate `CanonicalBoard` snapshots
+/// before CDT rescue (`07_polish_before_cdt`), after CDT+Diff (`08_polish_after_cdt_diff`),
+/// and after GND pour (`09_polish_after_gnd_pour`) for before/after engineering inspection.
+pub fn route_board_in_place_with_snapshots(
+    board: &mut CanonicalBoard,
+    semantics: &SemanticAnalysis,
+    config: RouteConfig,
+    mut snapshots_out: Option<&mut Vec<(String, CanonicalBoard)>>,
 ) -> Option<(RouteReport, Vec<NetRouteMetric>)> {
     let t0 = std::time::Instant::now();
     board.tracks.clear();
@@ -370,6 +429,7 @@ pub fn route_board_in_place(
             aggressor_strength,
             victim_sensitivity,
             pad_ids: valid_pids,
+            escape_stubs: vec![Vec::new(); entries.len()],
             entries,
             mst_pairs,
             paths: vec![None; pair_cnt],
@@ -381,7 +441,65 @@ pub fn route_board_in_place(
         });
     }
 
+    let mut mcf_escaped_pins = 0usize;
+    let mut mcf_escaped_vias = 0usize;
+
     // Strict SI Priority Ordering:
+    // M4-4 WGSL GPU Parallel 2-Layer Wavefront Static Obstruction Probe (runs on full standalone / final passes):
+    // Evaluates up to 32 independent nets simultaneously on GPU to measure exact static-obstacle detour
+    // pressure and prioritize obstructed/trapped nets within each priority tier before open lanes fill!
+    let mut gpu_wavefront_backend: Option<String> = None;
+    let mut gpu_wavefront_queries = 0usize;
+    let mut net_static_pressure: HashMap<NetId, u32> = HashMap::new();
+    if config.use_gpu_wavefront && config.add_gnd_pour_and_stitching && routed_nets.len() >= 4 {
+        let mut probe_meta: Vec<(NetId, u32)> = Vec::new();
+        let mut wave_queries: Vec<GpuWaveQuery> = Vec::new();
+        for rn in &routed_nets {
+            if wave_queries.len() >= 32 {
+                break;
+            }
+            let mut best_pair: Option<(GridPt, GridPt, u32)> = None;
+            for &(ia, ib) in &rn.mst_pairs {
+                let a = rn.entries[ia];
+                let b = rn.entries[ib];
+                let manh = (a.x as i32 - b.x as i32).unsigned_abs()
+                    + (a.y as i32 - b.y as i32).unsigned_abs();
+                if (6..=135).contains(&manh) && best_pair.is_none_or(|(_, _, m)| manh > m) {
+                    best_pair = Some((a, b, manh));
+                }
+            }
+            if let Some((a, b, manh)) = best_pair {
+                wave_queries.push(GpuWaveQuery {
+                    start_x: a.x as u32,
+                    start_y: a.y as u32,
+                    start_layer: a.layer as u32,
+                    goal_x: b.x as u32,
+                    goal_y: b.y as u32,
+                    goal_layer: b.layer as u32,
+                    net_dense: rn.dense_id,
+                    flags: u32::from(rn.is_rf_top_only),
+                });
+                probe_meta.push((rn.net_id, manh));
+            }
+        }
+        if !wave_queries.is_empty() {
+            let (wf_res, used_gpu) =
+                solve_wavefront_batch_gpu(&grid, &wave_queries, 180, 0, 144, false);
+            gpu_wavefront_queries = wave_queries.len();
+            if used_gpu {
+                gpu_wavefront_backend = gpu_wavefront_adapter_name().map(str::to_string);
+            }
+            for ((nid, manh), res) in probe_meta.into_iter().zip(wf_res) {
+                let pressure_x100 = if res.reachable {
+                    res.cost_x10.saturating_mul(10) / manh.max(1)
+                } else {
+                    9999
+                };
+                net_static_pressure.insert(nid, pressure_x100);
+            }
+        }
+    }
+
     // 0: P0 Critical SI/RF (RF 50Ω -> USB Diff -> Crystal -> QSPI)
     // 1: P1 Short High-Current Power Trunks (<= 7 pins: VBUS, CRBAT, Buck SW)
     // 2: P2 Bus Interface (GPIO / USIM / I2C / UART / SWD — escape MCU cleanly before wide multi-pin rails!)
@@ -436,9 +554,20 @@ pub fn route_board_in_place(
             }
             (x1 - x0) + (y1 - y0)
         };
+        let obstructed_tier = |rn: &RoutedNet| -> u8 {
+            let p = net_static_pressure.get(&rn.net_id).copied().unwrap_or(100);
+            if p >= 250 {
+                0
+            } else if p >= 180 {
+                1
+            } else {
+                2
+            }
+        };
         route_stage(a)
             .cmp(&route_stage(b))
             .then_with(|| sub_prio(a).cmp(&sub_prio(b)))
+            .then_with(|| obstructed_tier(a).cmp(&obstructed_tier(b)))
             .then_with(|| span(a).cmp(&span(b)))
             .then_with(|| a.net_name.cmp(&b.net_name))
     });
@@ -510,6 +639,12 @@ pub fn route_board_in_place(
             let mut new_paths = vec![None; rn.mst_pairs.len()];
             let mut new_necked = vec![false; rn.mst_pairs.len()];
             rn.core_cells.clear();
+            for stub in &rn.escape_stubs {
+                for pt in stub {
+                    rn.core_cells
+                        .insert(grid.idx(pt.layer as usize, pt.y as usize, pt.x as usize));
+                }
+            }
             let my_hw_um = rn.width_um / 2;
             let em_params = AstarEmParams {
                 protect_corridor: rn.protect_corridor,
@@ -552,9 +687,11 @@ pub fn route_board_in_place(
                     cur_stamp,
                     &mut heap,
                 );
-                // Automatic neck-down fallback: if a wide (>= 300um) power trunk cannot squeeze through
-                // a tight QFN pin field at full width, retry that branch at 200um neck-down!
-                if path.is_none() && rn.width_um >= 300 && !rn.is_rf_top_only {
+                // Automatic neck-down fallback: if a wide power trunk (>= 300um -> 200um) OR fine-pitch
+                // bus/QSPI signal (>= 190um -> 150um) cannot squeeze through tight QFN/header pin alleys,
+                // retry that branch at its compliant neck-down width (Howard Johnson Eq. 6.23)!
+                if path.is_none() && rn.width_um >= 190 && !rn.is_rf_top_only {
+                    let neck_hw = rn.necked_width_um() / 2;
                     cur_stamp = cur_stamp.wrapping_add(1);
                     if cur_stamp == 0 {
                         visited_stamp.fill(0);
@@ -568,7 +705,7 @@ pub fn route_board_in_place(
                         start,
                         goal,
                         rn.dense_id,
-                        100, // 200um neck-down
+                        neck_hw,
                         &net_half_w_um,
                         false,
                         false,
@@ -609,11 +746,7 @@ pub fn route_board_in_place(
             unrouted += rn.paths.iter().filter(|p| p.is_none()).count();
             for (pi, path_opt) in rn.paths.iter().enumerate() {
                 let Some(path) = path_opt else { continue };
-                let eff_hw = if rn.pair_necked[pi] {
-                    100
-                } else {
-                    rn.width_um / 2
-                };
+                let eff_hw = rn.branch_width_um(pi) / 2;
                 for &pt in path {
                     let (ok, _) = check_cell_clearance(
                         &grid,
@@ -639,6 +772,185 @@ pub fn route_board_in_place(
             break;
         }
         pres_cost = (pres_cost * 1.45).min(60.0);
+    }
+
+    // 2a-rescue. M5-1 Post-PathFinder Residual Adaptive Min-Cost Flow Escape Rescue:
+    // Strictly monotonic (`>= 0` regression): ONLY targets unrouted fine-pitch IC pins, discovers
+    // live `dyn_via_halo == 0` free `B.Cu` via pockets, solves exact SPFA Min-Cost Flow to assign
+    // trapped pins jointly, and ONLY commits a rescue stub if strict DRC-clean A* completes the route!
+    if config.use_mcf_escape {
+        let mut unrouted_pin_inputs: Vec<EscapePinInput> = Vec::new();
+        let mut seen_pads: HashSet<PadId> = HashSet::new();
+        for rn in &routed_nets {
+            if rn.is_rf_top_only {
+                continue;
+            }
+            for (pi, &(ia, ib)) in rn.mst_pairs.iter().enumerate() {
+                if rn.paths[pi].is_some() {
+                    continue;
+                }
+                for &(pin_i, other_i) in &[(ia, ib), (ib, ia)] {
+                    let pid = rn.pad_ids[pin_i];
+                    if !seen_pads.insert(pid) {
+                        continue;
+                    }
+                    let other_pt = rn.entries[other_i];
+                    unrouted_pin_inputs.push(EscapePinInput {
+                        net_id: rn.net_id,
+                        dense_id: rn.dense_id,
+                        pad_id: pid,
+                        raw_entry: rn.entries[pin_i],
+                        target_xy: (other_pt.x as f32, other_pt.y as f32),
+                        is_top_only: rn.is_rf_top_only,
+                        prefer_top: rn.prefer_top_layer || diff_net_ids.contains(&rn.net_id),
+                        width_um: rn.width_um,
+                    });
+                }
+            }
+        }
+        if !unrouted_pin_inputs.is_empty() {
+            let rescue = plan_residual_mcf_escapes(board, &grid, &unrouted_pin_inputs);
+            if !rescue.pad_stubs.is_empty() {
+                for rn in &mut routed_nets {
+                    let has_cand = rn
+                        .pad_ids
+                        .iter()
+                        .any(|pid| rescue.pad_stubs.contains_key(pid));
+                    if !has_cand {
+                        continue;
+                    }
+                    let saved_entries = rn.entries.clone();
+                    let saved_stubs = rn.escape_stubs.clone();
+                    unclaim_net(&mut grid, &mut em_fields, rn);
+
+                    let mut rescued_pins: Vec<usize> = Vec::new();
+                    for (i, &pid) in rn.pad_ids.iter().enumerate() {
+                        if let Some(stub) = rescue.pad_stubs.get(&pid) {
+                            if let Some(&outer_pt) = stub.last() {
+                                rn.entries[i] = outer_pt;
+                                rn.escape_stubs[i] = stub.clone();
+                                rescued_pins.push(i);
+                            }
+                        }
+                    }
+
+                    // Attempt strict zero-conflict A* ONLY on unrouted pairs touching rescued pins
+                    let mut pin_succeeded = vec![false; rn.pad_ids.len()];
+                    let em_params = AstarEmParams {
+                        protect_corridor: rn.protect_corridor,
+                        aggressor_strength: rn.aggressor_strength,
+                        victim_sensitivity: rn.victim_sensitivity,
+                    };
+                    let neck_hw = rn.necked_width_um() / 2;
+                    for (pi, &(ia, ib)) in rn.mst_pairs.iter().enumerate() {
+                        if rn.paths[pi].is_some() {
+                            continue;
+                        }
+                        if !rescued_pins.contains(&ia) && !rescued_pins.contains(&ib) {
+                            continue;
+                        }
+                        let start = rn.entries[ia];
+                        let goal = rn.entries[ib];
+                        cur_stamp = cur_stamp.wrapping_add(1);
+                        if cur_stamp == 0 {
+                            visited_stamp.fill(0);
+                            cur_stamp = 1;
+                        }
+                        let mut path = astar_route_pair(
+                            &grid,
+                            &em_fields,
+                            em_params,
+                            None,
+                            start,
+                            goal,
+                            rn.dense_id,
+                            rn.width_um / 2,
+                            &net_half_w_um,
+                            false,
+                            false,
+                            &rn.core_cells,
+                            40.0,
+                            false,
+                            0.25,
+                            0.0,
+                            config.max_astar_expansions,
+                            &mut g_score,
+                            &mut came_from,
+                            &mut came_dir,
+                            &mut visited_stamp,
+                            cur_stamp,
+                            &mut heap,
+                        );
+                        let mut used_neck = false;
+                        if path.is_none() && rn.width_um >= 190 {
+                            cur_stamp = cur_stamp.wrapping_add(1);
+                            if cur_stamp == 0 {
+                                visited_stamp.fill(0);
+                                cur_stamp = 1;
+                            }
+                            path = astar_route_pair(
+                                &grid,
+                                &em_fields,
+                                em_params,
+                                None,
+                                start,
+                                goal,
+                                rn.dense_id,
+                                neck_hw,
+                                &net_half_w_um,
+                                false,
+                                false,
+                                &rn.core_cells,
+                                40.0,
+                                false,
+                                0.25,
+                                0.0,
+                                config.max_astar_expansions,
+                                &mut g_score,
+                                &mut came_from,
+                                &mut came_dir,
+                                &mut visited_stamp,
+                                cur_stamp,
+                                &mut heap,
+                            );
+                            used_neck = path.is_some();
+                        }
+                        if let Some(pts) = path {
+                            for pt in &pts {
+                                rn.core_cells.insert(grid.idx(
+                                    pt.layer as usize,
+                                    pt.y as usize,
+                                    pt.x as usize,
+                                ));
+                            }
+                            rn.paths[pi] = Some(pts);
+                            rn.pair_necked[pi] = used_neck;
+                            pin_succeeded[ia] = true;
+                            pin_succeeded[ib] = true;
+                        }
+                    }
+
+                    // Roll back any rescued pin whose unrouted pair STILL failed (zero unused vias!)
+                    for &i in &rescued_pins {
+                        if pin_succeeded[i] {
+                            mcf_escaped_pins += 1;
+                            mcf_escaped_vias += 1;
+                            for pt in &rn.escape_stubs[i] {
+                                rn.core_cells.insert(grid.idx(
+                                    pt.layer as usize,
+                                    pt.y as usize,
+                                    pt.x as usize,
+                                ));
+                            }
+                        } else {
+                            rn.entries[i] = saved_entries[i];
+                            rn.escape_stubs[i] = saved_stubs[i].clone();
+                        }
+                    }
+                    claim_net(&mut grid, &mut em_fields, rn);
+                }
+            }
+        }
     }
 
     // 2b & 2c. Quality-first 3-Pass Topological Trace Push-and-Shove + 2-Pass Whole-Board Trace Glossing!
@@ -719,12 +1031,14 @@ pub fn route_board_in_place(
             (rn.protect_corridor, rn.aggressor_strength, rn.victim_sensitivity) = saved_em;
             // Final absolute guarantee: if a branch still lands inside a foreign clearance halo at goal_idx,
             // drop ONLY that conflicting branch cleanly rather than leaving a DRC short!
+            let full_w = rn.width_um;
+            let necked_w = rn.necked_width_um();
             for (pi, path_opt) in rn.paths.iter_mut().enumerate() {
                 if let Some(ref path) = path_opt {
                     let eff_hw = if rn.pair_necked[pi] {
-                        100
+                        full_w.min(necked_w) / 2
                     } else {
-                        rn.width_um / 2
+                        full_w / 2
                     };
                     let bad_track = path.iter().any(|pt| {
                         !check_cell_clearance(
@@ -754,6 +1068,12 @@ pub fn route_board_in_place(
                 }
             }
             rn.core_cells.clear();
+            for stub in &rn.escape_stubs {
+                for pt in stub {
+                    rn.core_cells
+                        .insert(grid.idx(pt.layer as usize, pt.y as usize, pt.x as usize));
+                }
+            }
             for path in rn.paths.iter().flatten() {
                 for pt in path {
                     rn.core_cells
@@ -825,6 +1145,7 @@ pub fn route_board_in_place(
         let mut net_len_mm = 0.0f64;
         let mut net_manh_mm = 0.0f64;
         let mut net_via_set: HashSet<(u16, u16)> = HashSet::new();
+        let mut used_pins = vec![false; rn.pad_ids.len()];
 
         for (pi, &(ia, ib)) in rn.mst_pairs.iter().enumerate() {
             total_conns += 1;
@@ -842,21 +1163,23 @@ pub fn route_board_in_place(
             };
             routed_conns += 1;
             net_routed_conns += 1;
+            used_pins[ia] = true;
+            used_pins[ib] = true;
 
-            let branch_w_um = if rn.pair_necked[pi] {
-                rn.width_um.min(200)
-            } else {
-                rn.width_um
-            };
+            let branch_w_um = rn.branch_width_um(pi);
             let branch_w_nm = Nm::from_um(branch_w_um as i64);
             let stub_a_um = if fine_a { branch_w_um.min(150) } else { branch_w_um };
             let stub_b_um = if fine_b { branch_w_um.min(150) } else { branch_w_um };
 
-            // Connect exact physical pad A -> entry cell A (strictly guarded: must match entry A & <= 1.2mm!)
+            // Connect exact physical pad A -> entry cell A (skipped if MCF escape stub handles pad A!)
             let p_start = grid.cell_to_world_nm(path[0].x, path[0].y);
             let dist_a_mm = ((pa_world.x.0 - p_start.x.0) as f64 / 1_000_000.0)
                 .hypot((pa_world.y.0 - p_start.y.0) as f64 / 1_000_000.0);
-            if pa_world != p_start && path[0] == rn.entries[ia] && dist_a_mm <= 1.25 {
+            if rn.escape_stubs[ia].is_empty()
+                && pa_world != p_start
+                && path[0] == rn.entries[ia]
+                && dist_a_mm <= 1.25
+            {
                 let d_stub = emit_segment(
                     board,
                     rn.net_id,
@@ -916,11 +1239,15 @@ pub fn route_board_in_place(
                 e.0 += 1;
                 e.1 += d_seg;
             }
-            // Connect entry cell B -> exact physical pad B (strictly guarded: must match entry B & <= 1.2mm!)
+            // Connect entry cell B -> exact physical pad B (skipped if MCF escape stub handles pad B!)
             let p_end = grid.cell_to_world_nm(last.x, last.y);
             let dist_b_mm = ((pb_world.x.0 - p_end.x.0) as f64 / 1_000_000.0)
                 .hypot((pb_world.y.0 - p_end.y.0) as f64 / 1_000_000.0);
-            if pb_world != p_end && last == rn.entries[ib] && dist_b_mm <= 1.25 {
+            if rn.escape_stubs[ib].is_empty()
+                && pb_world != p_end
+                && last == rn.entries[ib]
+                && dist_b_mm <= 1.25
+            {
                 let d_stub = emit_segment(
                     board,
                     rn.net_id,
@@ -933,6 +1260,70 @@ pub fn route_board_in_place(
                 let e = width_buckets.entry(stub_b_um).or_default();
                 e.0 += 1;
                 e.1 += d_stub;
+            }
+        }
+
+        // Emit each routed pin's M5-1 MCF fine-pitch escape stub ONCE (zero floating stubs on unrouted pins!)
+        for (pin_i, stub) in rn.escape_stubs.iter().enumerate() {
+            if !used_pins[pin_i] || stub.is_empty() {
+                continue;
+            }
+            let esc_w_um = rn.width_um.min(150);
+            let esc_w_nm = Nm::from_um(esc_w_um as i64);
+            let p_world = board.pads[rn.pad_ids[pin_i]].position;
+            let p0 = grid.cell_to_world_nm(stub[0].x, stub[0].y);
+            let d0_mm = ((p_world.x.0 - p0.x.0) as f64 / 1_000_000.0)
+                .hypot((p_world.y.0 - p0.y.0) as f64 / 1_000_000.0);
+            if p_world != p0 && d0_mm <= 1.25 {
+                let d_s = emit_segment(board, rn.net_id, stub[0].layer, esc_w_nm, p_world, p0);
+                net_len_mm += d_s;
+                let e = width_buckets.entry(esc_w_um).or_default();
+                e.0 += 1;
+                e.1 += d_s;
+            }
+            let mut seg_s = 0usize;
+            for k in 1..stub.len() {
+                let prev = stub[k - 1];
+                let cur = stub[k];
+                if cur.layer != prev.layer {
+                    if k - 1 > seg_s {
+                        let a_nm = grid.cell_to_world_nm(stub[seg_s].x, stub[seg_s].y);
+                        let b_nm = grid.cell_to_world_nm(prev.x, prev.y);
+                        let d_seg = emit_segment(board, rn.net_id, prev.layer, esc_w_nm, a_nm, b_nm);
+                        net_len_mm += d_seg;
+                        let e = width_buckets.entry(esc_w_um).or_default();
+                        e.0 += 1;
+                        e.1 += d_seg;
+                    }
+                    net_via_set.insert((cur.x, cur.y));
+                    seg_s = k;
+                } else if k - 1 > seg_s {
+                    let s0 = stub[seg_s];
+                    let dx1 = (prev.x as i32 - s0.x as i32).signum();
+                    let dy1 = (prev.y as i32 - s0.y as i32).signum();
+                    let dx2 = (cur.x as i32 - prev.x as i32).signum();
+                    let dy2 = (cur.y as i32 - prev.y as i32).signum();
+                    if dx1 != dx2 || dy1 != dy2 {
+                        let a_nm = grid.cell_to_world_nm(s0.x, s0.y);
+                        let b_nm = grid.cell_to_world_nm(prev.x, prev.y);
+                        let d_seg = emit_segment(board, rn.net_id, prev.layer, esc_w_nm, a_nm, b_nm);
+                        net_len_mm += d_seg;
+                        let e = width_buckets.entry(esc_w_um).or_default();
+                        e.0 += 1;
+                        e.1 += d_seg;
+                        seg_s = k - 1;
+                    }
+                }
+            }
+            let slast = *stub.last().unwrap();
+            if stub.len() - 1 > seg_s {
+                let a_nm = grid.cell_to_world_nm(stub[seg_s].x, stub[seg_s].y);
+                let b_nm = grid.cell_to_world_nm(slast.x, slast.y);
+                let d_seg = emit_segment(board, rn.net_id, slast.layer, esc_w_nm, a_nm, b_nm);
+                net_len_mm += d_seg;
+                let e = width_buckets.entry(esc_w_um).or_default();
+                e.0 += 1;
+                e.1 += d_seg;
             }
         }
 
@@ -1001,12 +1392,156 @@ pub fn route_board_in_place(
         .filter(|rn| has_net_clearance_conflict(&grid, rn, &net_half_w_um))
         .count();
 
+    // 3a-cdt. M5-2 Pure-Rust 2-Layer CDT Triangulation + Continuous Gridless Rescue & Rubber-Band Pull-Tight!
+    // Breaks the `0.20 mm` raster quantization wall on residual unrouted connections using exact continuous
+    // channel capacity (`0.28 mm` pitch vs `0.40 mm` raster) and Voronoi empty-circle via placement,
+    // strictly gated by exact `1 nm` continuous DRC verification before committing any copper!
+    let mut cdt_rescued_connections = 0usize;
+    let mut cdt_vias_added = 0usize;
+    let mut cdt_rubberband_bends_removed = 0usize;
+    if let Some(snaps) = snapshots_out.as_deref_mut() {
+        snaps.push(("07_polish_before_cdt".into(), board.clone()));
+    }
+
+    let mut cdt_wire_saved_mm = 0.0f64;
+    if config.enable_cdt_gridless_rescue && config.add_gnd_pour_and_stitching {
+        let mut unrouted_specs: Vec<UnroutedPairSpec> = Vec::new();
+        let mut unrouted_map: Vec<(usize, usize)> = Vec::new(); // (rn_idx, tier_idx)
+        for (rn_idx, rn) in routed_nets.iter().enumerate() {
+            let tier_idx = match rn.priority_tier {
+                PriorityTier::P0CriticalSiRf => 0,
+                PriorityTier::P1PowerTrunk => 1,
+                PriorityTier::P2BusInterface => 2,
+                PriorityTier::P3Standard => 3,
+            };
+            for (pi, &(ia, ib)) in rn.mst_pairs.iter().enumerate() {
+                if rn.paths[pi].is_none() {
+                    unrouted_specs.push(UnroutedPairSpec {
+                        net_id: rn.net_id,
+                        pad_a: rn.pad_ids[ia],
+                        pad_b: rn.pad_ids[ib],
+                        width_um: rn.width_um,
+                        is_rf_top_only: rn.is_rf_top_only,
+                        prefer_top_layer: rn.prefer_top_layer,
+                    });
+                    unrouted_map.push((rn_idx, tier_idx));
+                }
+            }
+        }
+        let mut protected_nets: HashSet<NetId> = diff_net_ids.clone();
+        for &nid in &rf_net_ids {
+            protected_nets.insert(nid);
+        }
+        let prev_tracks: HashSet<_> = board.tracks.keys().collect();
+        let prev_vias: HashSet<_> = board.vias.keys().collect();
+
+        let cdt_rep = rescue_and_rubberband_board(
+            board,
+            &unrouted_specs,
+            &protected_nets,
+            config.via_od_um,
+            config.via_drill_um,
+        );
+        cdt_rescued_connections = cdt_rep.rescued_pair_indices.len();
+        cdt_vias_added = cdt_rep.cdt_vias_added;
+        cdt_rubberband_bends_removed = cdt_rep.rubberband_bends_removed;
+        cdt_wire_saved_mm = cdt_rep.rubberband_wire_saved_mm;
+        total_wire_len_mm = (total_wire_len_mm - cdt_wire_saved_mm).max(0.0);
+
+        // Update routing metrics & priority-tier counters for every strictly rescued connection
+        for (spec_idx, add_len, add_vias) in cdt_rep.rescued_len_mm_by_idx {
+            let (rn_idx, tier_idx) = unrouted_map[spec_idx];
+            let m = &mut net_metrics[rn_idx];
+            let was_full = m.routed_connections == m.total_connections && !m.conflicted;
+            m.routed_connections = (m.routed_connections + 1).min(m.total_connections);
+            m.routed_len_mm += add_len;
+            m.via_count += add_vias;
+            routed_conns += 1;
+            total_wire_len_mm += add_len;
+            total_vias += add_vias;
+            prio_buckets[tier_idx].routed_connections += 1;
+            prio_buckets[tier_idx].total_vias += add_vias;
+            let now_full = m.routed_connections == m.total_connections && !m.conflicted;
+            if !was_full && now_full {
+                fully_routed_nets += 1;
+                prio_buckets[tier_idx].fully_routed_nets += 1;
+            }
+        }
+
+        // Rasterize any newly added CDT continuous tracks & Voronoi vias into `grid.dyn_occ`
+        // so Stage 4 GND stitching vias stay 100% DRC-clear of all freshly committed CDT copper!
+        let nx_i = grid.nx as i32;
+        let ny_i = grid.ny as i32;
+        for (tid, tr) in &board.tracks {
+            if prev_tracks.contains(&tid) || tr.layer as usize >= grid.layers {
+                continue;
+            }
+            if let TrackGeometry::Line(seg) = tr.geometry {
+                let (x0, y0) = grid.world_to_cell_f32(seg.p0);
+                let (x1, y1) = grid.world_to_cell_f32(seg.p1);
+                let steps = ((x1 - x0).hypot(y1 - y0).ceil() as usize * 2).max(2);
+                for k in 0..=steps {
+                    let t = k as f32 / steps as f32;
+                    let cx = (x0 + (x1 - x0) * t).round() as i32;
+                    let cy = (y0 + (y1 - y0) * t).round() as i32;
+                    for dy in -1..=1 {
+                        let yy = cy + dy;
+                        if yy < 0 || yy >= ny_i {
+                            continue;
+                        }
+                        for dx in -1..=1 {
+                            let xx = cx + dx;
+                            if xx < 0 || xx >= nx_i {
+                                continue;
+                            }
+                            let c = grid.idx(tr.layer as usize, yy as usize, xx as usize);
+                            grid.dyn_occ[c] = grid.dyn_occ[c].saturating_add(1);
+                        }
+                    }
+                }
+            }
+        }
+        for (vid, via) in &board.vias {
+            if prev_vias.contains(&vid) {
+                continue;
+            }
+            let (vx, vy) = grid.world_to_cell_f32(via.position);
+            let cx = vx.round() as i32;
+            let cy = vy.round() as i32;
+            for dy in -2..=2 {
+                let yy = cy + dy;
+                if yy < 0 || yy >= ny_i {
+                    continue;
+                }
+                for dx in -2..=2 {
+                    if dx * dx + dy * dy > 5 {
+                        continue;
+                    }
+                    let xx = cx + dx;
+                    if xx < 0 || xx >= nx_i {
+                        continue;
+                    }
+                    for l in 0..grid.layers {
+                        let c = grid.idx(l, yy as usize, xx as usize);
+                        grid.dyn_occ[c] = grid.dyn_occ[c].saturating_add(1);
+                    }
+                    let c2 = grid.idx2d(yy as usize, xx as usize);
+                    grid.via_blocked_owner[c2] = OWNER_HARD_BLOCK;
+                }
+            }
+        }
+    }
+
     // 3b. M3-T2 Differential Pair Flight-Time Skew Matching & Anti-Self-Coupling Meander (Johnson §6.10.2 & §12.8)
     let diff_match = if config.enable_shove_and_gloss && !diff_pairs.is_empty() {
         match_differential_pairs_in_place(board, semantics, &diff_pairs, 127)
     } else {
         crate::diff_meander::DiffMatchReport::default()
     };
+
+    if let Some(snaps) = snapshots_out.as_deref_mut() {
+        snaps.push(("08_polish_after_cdt_diff".into(), board.clone()));
+    }
 
     // 4. Dual-Side GND Copper Pour Zones (clipped clear of RF keepout!) + Companion Return Vias + Safe GND Stitching Vias
     let (gnd_pour_zones, gnd_stitching_vias, companion_return_vias) =
@@ -1022,6 +1557,10 @@ pub fn route_board_in_place(
         } else {
             (0, 0, 0)
         };
+
+    if let Some(snaps) = snapshots_out {
+        snaps.push(("09_polish_after_gnd_pour".into(), board.clone()));
+    }
 
     // 5. Continuous-Geometry Sub-Grid Elastic Copper DRC Legalizer + Exact 1nm Zero-Crossing Audit!
     let (
@@ -1115,6 +1654,14 @@ pub fn route_board_in_place(
         dead_copper_removed: post_emc.dead_copper_islands_removed,
         silkscreen_relocated: post_emc.silkscreen_items_relocated,
         silkscreen_clipped: post_emc.silkscreen_strokes_clipped,
+        gpu_wavefront_backend,
+        gpu_wavefront_queries,
+        mcf_escaped_pins,
+        mcf_escaped_vias,
+        cdt_rescued_connections,
+        cdt_vias_added,
+        cdt_rubberband_bends_removed,
+        cdt_wire_saved_mm,
         width_tier_stats,
         priority_tier_stats,
         worst_nets,
@@ -1451,11 +1998,7 @@ fn astar_route_pair(
 fn has_net_clearance_conflict(grid: &RoutingGrid, rn: &RoutedNet, net_half_w_um: &[u16]) -> bool {
     for (pi, path_opt) in rn.paths.iter().enumerate() {
         let Some(path) = path_opt else { continue };
-        let eff_hw = if rn.pair_necked[pi] {
-            100
-        } else {
-            rn.width_um / 2
-        };
+        let eff_hw = rn.branch_width_um(pi) / 2;
         for &pt in path {
             let (ok, _) = check_cell_clearance(
                 grid,
@@ -1502,9 +2045,13 @@ fn check_cell_clearance(
     let cy = y as i32;
     let center_c = grid.idx(layer, y, x);
 
-    // 3x-5x Fast-Path: for standard 0.15/0.20mm traces (`my_hw_um <= 105`), if no wide trace/via
-    // (`hw >= 140`) exists within `±2` cells (`dyn_wide_occ == 0`), we ONLY need to inspect the 3x3 `±1` box!
+    // M4-4 Exact O(1) Fast-Path: for standard 0.15/0.20mm traces (`my_hw_um <= 105`), if neither
+    // wide copper (`dyn_wide_occ == 0`) nor ANY copper in the 3x3 box (`dyn_sig_halo == 0`) exists,
+    // return `(true, 0)` immediately in 2 L1 reads (mathematically bit-identical to scanning 9–37 cells)!
     if my_hw_um <= 105 && grid.dyn_wide_occ[center_c] == 0 {
+        if grid.dyn_sig_halo[center_c] == 0 {
+            return (true, 0);
+        }
         for dy in -1..=1 {
             let yy = cy + dy;
             if yy < 0 || yy >= ny {
@@ -1581,6 +2128,11 @@ fn check_cell_clearance(
 /// signals (`>= 0.20 mm` gap) and wide `0.35–0.50 mm` power/RF trunks (`>= 0.14 mm` gap)!
 #[inline]
 fn check_via_clearance(grid: &RoutingGrid, y: usize, x: usize, net_dense: i32) -> (bool, u16) {
+    // M4-4 Exact O(1) Fast-Path: if no copper occupies any cell in the 2-layer d² <= 10 via circle,
+    // return `(true, 0)` in 1 L1 read instead of 74 scattered 2-layer lookups!
+    if grid.dyn_via_halo[grid.idx2d(y, x)] == 0 {
+        return (true, 0);
+    }
     let mut clash = 0u16;
     let nx = grid.nx as i32;
     let ny = grid.ny as i32;
@@ -1637,11 +2189,7 @@ fn claim_net(grid: &mut RoutingGrid, em_fields: &mut EmFieldGrid, rn: &mut Route
 
     for (pi, path_opt) in rn.paths.iter().enumerate() {
         let Some(path) = path_opt else { continue };
-        let eff_hw: u16 = if rn.pair_necked[pi] {
-            rn.width_um.min(200) / 2
-        } else {
-            rn.width_um / 2
-        };
+        let eff_hw: u16 = rn.branch_width_um(pi) / 2;
         for (k, &pt) in path.iter().enumerate() {
             let l = pt.layer as usize;
             let c = grid.idx(l, pt.y as usize, pt.x as usize);
@@ -1652,6 +2200,45 @@ fn claim_net(grid: &mut RoutingGrid, em_fields: &mut EmFieldGrid, rn: &mut Route
                 .or_insert(eff_hw);
             // Via copper barrel (`±1` cell on both layers = 0.55 mm OD -> half-width 135um on halo cells)
             if k > 0 && path[k - 1].layer != pt.layer {
+                rn.vias.push((pt.x, pt.y));
+                let cx = pt.x as i32;
+                let cy = pt.y as i32;
+                for vl in 0..grid.layers {
+                    for dy in -1..=1 {
+                        let yy = cy + dy;
+                        if yy < 0 || yy >= ny {
+                            continue;
+                        }
+                        for dx in -1..=1 {
+                            let xx = cx + dx;
+                            if xx < 0 || xx >= nx {
+                                continue;
+                            }
+                            let vc = grid.idx(vl, yy as usize, xx as usize);
+                            let v_hw = if dx == 0 && dy == 0 { 290 } else { 120 };
+                            cell_hw_map
+                                .entry(vc)
+                                .and_modify(|h| *h = (*h).max(v_hw))
+                                .or_insert(v_hw);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Also claim this net's M5-1 MCF fine-pitch escape stubs & staggered escape vias so other nets
+    // strictly respect full trace-to-trace and via-to-trace clearance inside the IC escape apron!
+    let esc_hw: u16 = rn.width_um.min(150) / 2;
+    for stub in &rn.escape_stubs {
+        for (k, &pt) in stub.iter().enumerate() {
+            let l = pt.layer as usize;
+            let c = grid.idx(l, pt.y as usize, pt.x as usize);
+            core_uniq.insert(c);
+            cell_hw_map
+                .entry(c)
+                .and_modify(|h| *h = (*h).max(esc_hw))
+                .or_insert(esc_hw);
+            if k > 0 && stub[k - 1].layer != pt.layer {
                 rn.vias.push((pt.x, pt.y));
                 let cx = pt.x as i32;
                 let cy = pt.y as i32;
@@ -1690,11 +2277,39 @@ fn claim_net(grid: &mut RoutingGrid, em_fields: &mut EmFieldGrid, rn: &mut Route
             grid.dyn_single_net[c] = OWNER_FREE;
             grid.dyn_hw_um[c] = grid.dyn_hw_um[c].max(hw);
         }
+        let l = c / plane;
+        let rem = c % plane;
+        let cy = (rem / grid.nx) as i32;
+        let cx = (rem % grid.nx) as i32;
+        // M4-4 Maintain exact O(1) 3×3 same-layer signal halo
+        let y0 = (cy - 1).max(0);
+        let y1 = (cy + 1).min(ny - 1);
+        let x0 = (cx - 1).max(0);
+        let x1 = (cx + 1).min(nx - 1);
+        for yy in y0..=y1 {
+            let row_base = (l * grid.ny + yy as usize) * grid.nx;
+            for xx in x0..=x1 {
+                let hc = row_base + xx as usize;
+                grid.dyn_sig_halo[hc] = grid.dyn_sig_halo[hc].saturating_add(1);
+            }
+        }
+        // M4-4 Maintain exact O(1) 2-layer d² <= 10 via circular halo
+        let vy0 = (cy - 3).max(0);
+        let vy1 = (cy + 3).min(ny - 1);
+        let vx0 = (cx - 3).max(0);
+        let vx1 = (cx + 3).min(nx - 1);
+        for yy in vy0..=vy1 {
+            let dy2 = (yy - cy) * (yy - cy);
+            let row2d = yy as usize * grid.nx;
+            for xx in vx0..=vx1 {
+                let dx = xx - cx;
+                if dy2 + dx * dx <= 10 {
+                    let h2 = row2d + xx as usize;
+                    grid.dyn_via_halo[h2] = grid.dyn_via_halo[h2].saturating_add(1);
+                }
+            }
+        }
         if hw >= 140 {
-            let l = c / plane;
-            let rem = c % plane;
-            let cy = (rem / grid.nx) as i32;
-            let cx = (rem % grid.nx) as i32;
             for dy in -2..=2 {
                 let yy = cy + dy;
                 if yy < 0 || yy >= ny {
@@ -1739,11 +2354,37 @@ fn unclaim_net(grid: &mut RoutingGrid, em_fields: &mut EmFieldGrid, rn: &mut Rou
             grid.dyn_single_net[c] = OWNER_FREE;
             grid.dyn_hw_um[c] = 0;
         }
+        let l = c / plane;
+        let rem = c % plane;
+        let cy = (rem / grid.nx) as i32;
+        let cx = (rem % grid.nx) as i32;
+        let y0 = (cy - 1).max(0);
+        let y1 = (cy + 1).min(ny - 1);
+        let x0 = (cx - 1).max(0);
+        let x1 = (cx + 1).min(nx - 1);
+        for yy in y0..=y1 {
+            let row_base = (l * grid.ny + yy as usize) * grid.nx;
+            for xx in x0..=x1 {
+                let hc = row_base + xx as usize;
+                grid.dyn_sig_halo[hc] = grid.dyn_sig_halo[hc].saturating_sub(1);
+            }
+        }
+        let vy0 = (cy - 3).max(0);
+        let vy1 = (cy + 3).min(ny - 1);
+        let vx0 = (cx - 3).max(0);
+        let vx1 = (cx + 3).min(nx - 1);
+        for yy in vy0..=vy1 {
+            let dy2 = (yy - cy) * (yy - cy);
+            let row2d = yy as usize * grid.nx;
+            for xx in vx0..=vx1 {
+                let dx = xx - cx;
+                if dy2 + dx * dx <= 10 {
+                    let h2 = row2d + xx as usize;
+                    grid.dyn_via_halo[h2] = grid.dyn_via_halo[h2].saturating_sub(1);
+                }
+            }
+        }
         if hw >= 140 {
-            let l = c / plane;
-            let rem = c % plane;
-            let cy = (rem / grid.nx) as i32;
-            let cx = (rem % grid.nx) as i32;
             for dy in -2..=2 {
                 let yy = cy + dy;
                 if yy < 0 || yy >= ny {
@@ -2386,6 +3027,12 @@ fn reroute_net_strict(
     let mut new_paths = vec![None; rn.mst_pairs.len()];
     let mut new_necked = vec![false; rn.mst_pairs.len()];
     rn.core_cells.clear();
+    for stub in &rn.escape_stubs {
+        for pt in stub {
+            rn.core_cells
+                .insert(grid.idx(pt.layer as usize, pt.y as usize, pt.x as usize));
+        }
+    }
     let my_hw_um = rn.width_um / 2;
     let em_params = AstarEmParams {
         protect_corridor: rn.protect_corridor,
@@ -2428,7 +3075,8 @@ fn reroute_net_strict(
             *cur_stamp,
             heap,
         );
-        if path.is_none() && rn.width_um >= 300 && !rn.is_rf_top_only {
+        if path.is_none() && rn.width_um >= 190 && !rn.is_rf_top_only {
+            let neck_hw = rn.necked_width_um() / 2;
             *cur_stamp = cur_stamp.wrapping_add(1);
             if *cur_stamp == 0 {
                 visited_stamp.fill(0);
@@ -2442,7 +3090,7 @@ fn reroute_net_strict(
                 start,
                 goal,
                 rn.dense_id,
-                100,
+                neck_hw,
                 net_half_w_um,
                 false,
                 false,
@@ -2612,6 +3260,12 @@ fn gloss_and_straighten_all_nets(
         }
         if net_changed {
             rn.core_cells.clear();
+            for stub in &rn.escape_stubs {
+                for pt in stub {
+                    rn.core_cells
+                        .insert(grid.idx(pt.layer as usize, pt.y as usize, pt.x as usize));
+                }
+            }
             for path in rn.paths.iter().flatten() {
                 for pt in path {
                     rn.core_cells

@@ -1,11 +1,14 @@
 //! Multi-stage physics-aware 45° PathFinder auto-router, Dual-Side GND Copper Pour +
 //! Stitching Via generator, and closed-loop Place+Route Co-Optimizer (`autopcb-route`).
 
+pub mod cdt_rubberband;
 pub mod co_opt;
 pub mod diff_meander;
 pub mod em_fields;
+pub mod gpu_wavefront;
 pub mod grid;
 pub mod legalize_copper;
+pub mod mcf_escape;
 pub mod post_emc;
 pub mod router;
 pub mod si_model;
@@ -15,7 +18,11 @@ use autopcb_ir::CanonicalBoard;
 use autopcb_semantic::{analyze_board, SemanticAnalysis};
 use thiserror::Error;
 
-pub use co_opt::{co_optimize_place_and_route, CoOptConfig, CoOptReport, CoOptRoundLog};
+pub use co_opt::{
+    co_optimize_place_and_route, co_optimize_place_and_route_multi,
+    co_optimize_place_and_route_with_snapshots, CoOptConfig, CoOptParetoEntry, CoOptQdSummary,
+    CoOptReport, CoOptRoundLog,
+};
 pub use diff_meander::{detect_differential_pairs, match_differential_pairs_in_place, DiffMatchReport, DiffPairSpec};
 pub use legalize_copper::{legalize_routed_copper, CopperLegalizeReport};
 pub use post_emc::{harden_post_route_emc_and_silkscreen, PostEmcReport};
@@ -43,6 +50,8 @@ pub struct CoOptResult {
     pub board: CanonicalBoard,
     pub semantics: SemanticAnalysis,
     pub report: CoOptReport,
+    /// Optional stage-by-stage intermediate board snapshots when `CoOptConfig::capture_stage_snapshots` is enabled.
+    pub stage_snapshots: Vec<(String, CanonicalBoard)>,
 }
 
 /// Runs standalone PathFinder 45° routing + dual-side GND pour & stitching on a placed board.
@@ -69,13 +78,35 @@ pub fn co_optimize_board(
     co_cfg: CoOptConfig,
 ) -> Result<CoOptResult, RouteError> {
     let semantics = analyze_board(input_board);
-    let (board, report) =
-        co_optimize_place_and_route(input_board, &semantics, route_cfg, co_cfg)
+    let seeds = vec![("Primary".to_string(), input_board.clone())];
+    let (board, report, stage_snapshots) =
+        co_optimize_place_and_route_with_snapshots(&seeds, &semantics, route_cfg, co_cfg)
             .ok_or(RouteError::MissingOutline)?;
     Ok(CoOptResult {
         board,
         semantics,
         report,
+        stage_snapshots,
+    })
+}
+
+/// Runs closed-loop MAP-Elites + NSGA-III Multi-Seed Place↔Route Co-Optimization starting from
+/// multiple diverse Pareto-optimal placement boards evaluated concurrently at Round 0.
+pub fn co_optimize_from_pareto_seeds(
+    seed_boards: &[(String, CanonicalBoard)],
+    route_cfg: RouteConfig,
+    co_cfg: CoOptConfig,
+) -> Result<CoOptResult, RouteError> {
+    let first_board = &seed_boards.first().ok_or(RouteError::MissingOutline)?.1;
+    let semantics = analyze_board(first_board);
+    let (board, report, stage_snapshots) =
+        co_optimize_place_and_route_with_snapshots(seed_boards, &semantics, route_cfg, co_cfg)
+            .ok_or(RouteError::MissingOutline)?;
+    Ok(CoOptResult {
+        board,
+        semantics,
+        report,
+        stage_snapshots,
     })
 }
 
@@ -158,8 +189,11 @@ mod tests {
             },
         )
         .expect("placement ok");
-        let routed = co_optimize_board(
-            &placed.board,
+        assert!(!placed.pareto_boards.is_empty());
+        assert!(placed.report.qd_archive.is_some());
+        assert!(placed.report.gnn_surrogate.is_some());
+        let routed = co_optimize_from_pareto_seeds(
+            &placed.pareto_boards,
             RouteConfig::default(),
             CoOptConfig {
                 max_rounds: 6,
@@ -172,5 +206,14 @@ mod tests {
         assert!((routed.report.final_completion_pct - 100.0).abs() < 1e-3);
         assert!(routed.report.final_route.total_track_segments > 0);
         assert_eq!(routed.report.final_route.gnd_pour_zones, 2);
+        let qd = routed.report.qd_archive.as_ref().expect("QD archive present");
+        assert!(qd.map_elites_occupied >= 1);
+        assert!(qd.pareto_front_size >= 1);
+        let gnn = routed
+            .report
+            .gnn_surrogate
+            .as_ref()
+            .expect("GNN surrogate summary present");
+        assert!(gnn.online_rls_updates >= 1);
     }
 }

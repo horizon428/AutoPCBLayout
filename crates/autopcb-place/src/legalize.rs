@@ -28,6 +28,8 @@ pub struct CompPlacementMeta {
     pub bottom_side_friendly: bool,
     /// True if this component MUST be locked flush against a board perimeter edge (USB-C, Antenna, SIM, edge-card).
     pub hard_edge_flush: bool,
+    /// Optional explicit power dissipation in mW from `Component::power_dissipation_mw`.
+    pub power_dissipation_mw: Option<f64>,
     /// Non-GND pad offsets `(dx_mm, dy_mm, net_dense_id)` relative to unrotated local courtyard center.
     pub local_pads: Vec<(f32, f32, u32)>,
     /// Local boxes `[dx, dy, hw, hh]` (relative to courtyard center) that physically occupy the OPPOSITE copper side
@@ -82,6 +84,10 @@ pub struct LegalizedCandidate {
     pub rf_to_antenna_mm: Option<f64>,
     pub top_utilization: f64,
     pub bottom_utilization: f64,
+    pub rudy_overflow_mm2: f64,
+    pub rudy_peak_ratio: f64,
+    pub peak_temp_c: f64,
+    pub crystal_temp_c: f64,
 }
 
 #[inline]
@@ -214,21 +220,24 @@ pub fn has_full_collision(
 ///    Anchor first, then all block satellites packed immediately into crisp collinear rows/columns via `place_in_aligned_strip`!
 /// 6. Stage 5: Remaining standalone parts packed into aligned strips beside their strongest connected neighbor.
 /// 7. Stage 6: Collinear Row/Column Alignment Snap + Pin-Level 4-Orientation (`0/90/180/270 deg`) Polish!
+pub(crate) type AnchorStageResult = (
+    Vec<Option<LegalizedComp>>,
+    Vec<WorldKeepoutBoxes>,
+    Vec<KeepoutBox>,
+    Option<usize>,
+    bool,
+);
+
+/// Shared Stages 0-3 anchor placement (fixed holes, antenna + keepout, edge-flush, bottom macros).
 #[allow(clippy::too_many_arguments)]
-pub fn legalize_population(
-    pop_index: usize,
+pub(crate) fn anchor_fixed_edge_and_bottom_macros(
     raw: &[GpuCompState],
     metas: &[CompPlacementMeta],
-    blocks: &[DenseFunctionalBlock],
-    hub_idx: Option<usize>,
-    net_si_weights: &[f32],
     poly: &BoardPolygon,
-    edge_offsets: &[u32],
-    edges: &[GpuPlaceEdge],
     edge_margin: f32,
     gap_mm: f32,
     allow_bottom_spillover: bool,
-) -> LegalizedCandidate {
+) -> AnchorStageResult {
     let n = raw.len();
     let board_w = poly.width;
     let board_h = poly.height;
@@ -353,7 +362,6 @@ pub fn legalize_population(
     }
 
     // --- STAGE 3: Bulky Bottom Mechanical/TH Macros (`BT1`, elongated `S2`/`S3`/`S4`) ---
-    // Placing bulky TH/mechanical bodies on Bottom frees the entire Top layer for Single-Side SMT reflow!
     let mut bottom_mechs: Vec<usize> = (0..n)
         .filter(|&ci| placed[ci].is_none() && allow_bottom_spillover && metas[ci].prefer_bottom_mech)
         .collect();
@@ -364,7 +372,6 @@ pub fn legalize_population(
         let meta = &metas[ci];
         let aspect = st.hw.max(st.hh) / st.hw.min(st.hh).max(0.3);
         let lc_opt = if aspect >= 2.5 && meta.role != ComponentRole::BatteryHolder {
-            // Elongated TH switches/reed sensors align flush & parallel to the Left/Right long board edges!
             place_elongated_along_long_edge(
                 ci,
                 st,
@@ -377,7 +384,6 @@ pub fn legalize_population(
                 gap_mm,
             )
         } else {
-            // BatteryHolder (`BT1`) stays horizontal (`rot = 0`, spanning width cleanly instead of blocking half the board height!)
             let target_y = if antenna_idx.is_some_and(|ai| placed[ai].unwrap().y_mm > board_h * 0.5)
             {
                 (board_h * 0.28).clamp(edge_margin + st.hh, board_h - edge_margin - st.hh)
@@ -406,6 +412,45 @@ pub fn legalize_population(
             commit(ci, lc, &mut placed, &mut placed_opp);
         }
     }
+
+    (placed, placed_opp, keepouts, antenna_idx, ant_at_top)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn legalize_population(
+    pop_index: usize,
+    raw: &[GpuCompState],
+    metas: &[CompPlacementMeta],
+    blocks: &[DenseFunctionalBlock],
+    hub_idx: Option<usize>,
+    net_si_weights: &[f32],
+    poly: &BoardPolygon,
+    edge_offsets: &[u32],
+    edges: &[GpuPlaceEdge],
+    edge_margin: f32,
+    gap_mm: f32,
+    allow_bottom_spillover: bool,
+) -> LegalizedCandidate {
+    let n = raw.len();
+    let board_w = poly.width;
+    let board_h = poly.height;
+    let (mut placed, mut placed_opp, keepouts, antenna_idx, ant_at_top) =
+        anchor_fixed_edge_and_bottom_macros(
+            raw,
+            metas,
+            poly,
+            edge_margin,
+            gap_mm,
+            allow_bottom_spillover,
+        );
+
+    let commit = |ci: usize,
+                  lc: LegalizedComp,
+                  placed: &mut [Option<LegalizedComp>],
+                  placed_opp: &mut [WorldKeepoutBoxes]| {
+        placed_opp[ci] = transform_opp_keepouts(lc.x_mm, lc.y_mm, lc.rot_deg, lc.side, &metas[ci]);
+        placed[ci] = Some(lc);
+    };
 
     // --- STAGE 3.5: Central Hub IC Placement (e.g. MCU U10) + Optimal 4-Way Hub Orientation ---
     // Placing the highest-connectivity Hub near board center spine and orienting its 4 pin faces
@@ -594,7 +639,7 @@ pub fn legalize_population(
             } else {
                 vec![BoardSide::Top]
             };
-            let chosen = search_free_slot(
+            let mut chosen = search_free_slot(
                 anc,
                 tx,
                 ty,
@@ -611,6 +656,70 @@ pub fn legalize_population(
                 false,
             )
             .unwrap_or_else(|| fallback_comp(st, meta, BoardSide::Top, board_w, board_h, edge_margin));
+
+            // If this Anchor is an RfModule and the Antenna (`E1`) is already placed, immediately
+            // orient the RfModule (`0/90/180/270 deg`) so its highest-weight RF feed pads face
+            // DIRECTLY toward the Antenna BEFORE placing RF Pi-matching passives & test jacks!
+            if meta.role == ComponentRole::RfModule {
+                if let Some(aidx) = antenna_idx {
+                    if let Some(ant_lc) = placed[aidx] {
+                        let base_hw = st.hw;
+                        let base_hh = st.hh;
+                        let flip_x = chosen.side != meta.orig_side;
+                        let mut best_rot = chosen.rot_deg;
+                        let mut best_hw = chosen.hw_mm;
+                        let mut best_hh = chosen.hh_mm;
+                        let mut best_dist = f32::MAX;
+                        for cand_rot in [0, 90, 180, 270] {
+                            let (chw, chh) = if cand_rot == 90 || cand_rot == 270 {
+                                (base_hh, base_hw)
+                            } else {
+                                (base_hw, base_hh)
+                            };
+                            if !poly.box_strictly_inside(chosen.x_mm, chosen.y_mm, chw, chh, edge_margin) {
+                                continue;
+                            }
+                            if has_full_collision(
+                                anc,
+                                chosen.x_mm,
+                                chosen.y_mm,
+                                chw,
+                                chh,
+                                cand_rot,
+                                chosen.side,
+                                meta,
+                                &placed,
+                                &placed_opp,
+                                &keepouts,
+                                gap_mm,
+                            ) {
+                                continue;
+                            }
+                            let mut rf_dist = 0.0f32;
+                            let mut rf_w_sum = 0.0f32;
+                            for &(dx, dy, pnid) in &meta.local_pads {
+                                let w = net_si_weights.get(pnid as usize).copied().unwrap_or(1.0);
+                                if w >= 10.0 {
+                                    let (rx, ry) = rotate_offset(dx, dy, cand_rot, flip_x);
+                                    let wx = chosen.x_mm + rx;
+                                    let wy = chosen.y_mm + ry;
+                                    rf_dist += ((wx - ant_lc.x_mm).hypot(wy - ant_lc.y_mm)) * w;
+                                    rf_w_sum += w;
+                                }
+                            }
+                            if rf_w_sum > 0.0 && rf_dist < best_dist {
+                                best_dist = rf_dist;
+                                best_rot = cand_rot;
+                                best_hw = chw;
+                                best_hh = chh;
+                            }
+                        }
+                        chosen.rot_deg = best_rot;
+                        chosen.hw_mm = best_hw;
+                        chosen.hh_mm = best_hh;
+                    }
+                }
+            }
             commit(anc, chosen, &mut placed, &mut placed_opp);
         }
 
@@ -686,23 +795,58 @@ pub fn legalize_population(
                 }
             }
 
-            // Try crisp collinear aligned strip around Anchor FIRST!
-            let chosen = place_in_aligned_strip(
-                ci,
-                st.hw,
-                st.hh,
-                hx,
-                hy,
-                anc_lc,
-                primary_side,
-                meta,
-                poly,
-                &placed,
-                &placed_opp,
-                &keepouts,
-                edge_margin,
-                gap_mm,
-            )
+            // If this satellite is on a supreme-priority RF chain (si_weight >= 10.0), target the
+            // direct launch corridor between the RfModule's RF pad and the Antenna (`E1`)!
+            let is_rf_sat = meta
+                .local_pads
+                .iter()
+                .any(|&(_, _, pnid)| net_si_weights.get(pnid as usize).copied().unwrap_or(1.0) >= 10.0);
+            if is_rf_sat {
+                if let Some(aidx) = antenna_idx {
+                    if let Some(ant_lc) = placed[aidx] {
+                        hx = hx * 0.50 + ant_lc.x_mm * 0.50;
+                        hy = hy * 0.50 + ant_lc.y_mm * 0.50;
+                    }
+                }
+            }
+
+            // For RF chain components, use direct corridor free-slot search FIRST (electrical shortness
+            // overrides cosmetic strip alignment!); otherwise try aligned strip around Anchor.
+            let chosen = if is_rf_sat {
+                search_free_slot(
+                    ci,
+                    hx,
+                    hy,
+                    st.hw,
+                    st.hh,
+                    &[primary_side],
+                    meta,
+                    poly,
+                    &placed,
+                    &placed_opp,
+                    &keepouts,
+                    edge_margin,
+                    gap_mm,
+                    false,
+                )
+            } else {
+                place_in_aligned_strip(
+                    ci,
+                    st.hw,
+                    st.hh,
+                    hx,
+                    hy,
+                    anc_lc,
+                    primary_side,
+                    meta,
+                    poly,
+                    &placed,
+                    &placed_opp,
+                    &keepouts,
+                    edge_margin,
+                    gap_mm,
+                )
+            }
             .or_else(|| {
                 // Fallback 1: tight ring search on primary side centered on Anchor
                 search_free_slot(
@@ -855,6 +999,7 @@ pub fn legalize_population(
         &mut placed_opp,
         raw,
         metas,
+        net_si_weights,
         poly,
         &keepouts,
         edge_margin,
@@ -867,6 +1012,7 @@ pub fn legalize_population(
         placed_opp,
         keepouts,
         metas,
+        net_si_weights,
         poly,
         edge_offsets,
         edges,
@@ -968,7 +1114,7 @@ fn compute_hub_pin_sector_target(
 /// non-fixed SMD components (`|Δw| <= 0.15 mm && |Δh| <= 0.15 mm`) on the same layer whenever
 /// swapping strictly lowers SI-weighted Pin-to-Pin HPWL — preserving 0 overlaps and 100% of
 /// row/column alignment!
-fn swap_same_size_components_for_pin_hpwl(
+pub(crate) fn swap_same_size_components_for_pin_hpwl(
     comps: &mut [LegalizedComp],
     raw: &[GpuCompState],
     metas: &[CompPlacementMeta],
@@ -1085,7 +1231,7 @@ fn swap_same_size_components_for_pin_hpwl(
     }
 }
 
-fn fallback_comp(
+pub(crate) fn fallback_comp(
     st: GpuCompState,
     meta: &CompPlacementMeta,
     side: BoardSide,
@@ -1408,7 +1554,7 @@ fn place_edge_flush(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn search_free_slot(
+pub(crate) fn search_free_slot(
     ci: usize,
     target_x: f32,
     target_y: f32,
@@ -1572,7 +1718,7 @@ fn search_free_slot_with_rot(
     None
 }
 
-fn compute_pin_hpwl(comps: &[LegalizedComp], metas: &[CompPlacementMeta]) -> f64 {
+pub(crate) fn compute_pin_hpwl(comps: &[LegalizedComp], metas: &[CompPlacementMeta]) -> f64 {
     let mut net_bounds: HashMap<u32, (f32, f32, f32, f32, u32)> = HashMap::new();
     for (ci, lc) in comps.iter().enumerate() {
         let meta = &metas[ci];
@@ -1601,11 +1747,12 @@ fn compute_pin_hpwl(comps: &[LegalizedComp], metas: &[CompPlacementMeta]) -> f64
 }
 
 #[allow(clippy::too_many_arguments)]
-fn polish_orientations_pin_hpwl(
+pub(crate) fn polish_orientations_pin_hpwl(
     comps: &mut [LegalizedComp],
     placed_opp: &mut [WorldKeepoutBoxes],
     raw: &[GpuCompState],
     metas: &[CompPlacementMeta],
+    net_si_weights: &[f32],
     poly: &BoardPolygon,
     keepouts: &[KeepoutBox],
     edge_margin: f32,
@@ -1691,17 +1838,20 @@ fn polish_orientations_pin_hpwl(
                         y0 = y0.min(wy);
                         y1 = y1.max(wy);
                     }
-                    total += (x1 - x0) + (y1 - y0);
+                    let si_w = net_si_weights.get(nid as usize).copied().unwrap_or(1.0);
+                    total += ((x1 - x0) + (y1 - y0)) * si_w;
+                }
+                // Subtle cosmetic tie-breaker (+0.35mm) if breaking aligned-strip orientation,
+                // never blocking a true electrical SI/RF wirelength reduction!
+                if cur.in_aligned_strip && (rot_deg - cur.rot_deg).rem_euclid(180) != 0 {
+                    total += 0.35;
                 }
                 total
             };
 
-            // Passives in aligned strips only test 180-deg flip to preserve exact row/col alignment!
-            let cand_rots: Vec<i32> = if cur.in_aligned_strip {
-                vec![(cur.rot_deg + 180) % 360]
-            } else {
-                vec![0, 90, 180, 270]
-            };
+            // Allow ALL 4 orientations (0/90/180/270 deg) for every component so electrical SI/RF
+            // wirelength always overrides cosmetic micro-passive alignment!
+            let cand_rots: Vec<i32> = vec![0, 90, 180, 270];
 
             let mut best_rot = cur.rot_deg;
             let mut best_hw = cur.hw_mm;
@@ -1772,12 +1922,13 @@ fn polish_orientations_pin_hpwl(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn evaluate_candidate(
+pub(crate) fn evaluate_candidate(
     pop_index: usize,
     comps: Vec<LegalizedComp>,
     placed_opp: Vec<WorldKeepoutBoxes>,
     keepouts: Vec<KeepoutBox>,
     metas: &[CompPlacementMeta],
+    net_si_weights: &[f32],
     poly: &BoardPolygon,
     edge_offsets: &[u32],
     edges: &[GpuPlaceEdge],
@@ -1918,6 +2069,20 @@ fn evaluate_candidate(
         0.0
     };
 
+    let rudy = crate::rudy::evaluate_legalized_rudy(
+        &comps,
+        metas,
+        net_si_weights,
+        poly.width as f64,
+        poly.height as f64,
+    );
+    let therm = crate::thermal_adjoint::evaluate_legalized_thermal(
+        &comps,
+        metas,
+        poly.width as f64,
+        poly.height as f64,
+    );
+
     let board_area = (poly.width as f64 * poly.height as f64).max(1.0);
     LegalizedCandidate {
         pop_index,
@@ -1940,6 +2105,10 @@ fn evaluate_candidate(
         rf_to_antenna_mm,
         top_utilization: top_area / board_area,
         bottom_utilization: bot_area / board_area,
+        rudy_overflow_mm2: rudy.overflow_mm2,
+        rudy_peak_ratio: rudy.peak_ratio,
+        peak_temp_c: therm.peak_temp_c,
+        crystal_temp_c: therm.crystal_temp_c,
     }
 }
 

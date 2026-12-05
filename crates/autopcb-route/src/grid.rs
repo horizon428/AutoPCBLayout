@@ -46,6 +46,13 @@ pub struct RoutingGrid {
     /// Bloom count of wide copper (`hw >= 140 um`: 0.35/0.50mm tracks & vias) within `±2` cells of this cell.
     /// Enables 3x-5x faster `±1` fast-path clearance checks for standard 0.15/0.20mm signal traces!
     pub dyn_wide_occ: Vec<u16>,
+    /// M4-4 Exact O(1) incremental 3×3 (`±1`) same-layer dynamic occupancy halo (`layers * ny * nx`).
+    /// When `dyn_sig_halo[c] == 0 && dyn_wide_occ[c] == 0` for standard traces (`hw <= 105um`),
+    /// `check_cell_clearance` returns `(true, 0)` in 2 L1 reads instead of scanning 9–37 neighbors!
+    pub dyn_sig_halo: Vec<u16>,
+    /// M4-4 Exact O(1) incremental 2-layer via circular halo (`d² <= 10`, `ny * nx`).
+    /// When `dyn_via_halo[idx2d] == 0`, `check_via_clearance` returns `(true, 0)` in 1 read instead of 74!
+    pub dyn_via_halo: Vec<u16>,
     /// PathFinder historical congestion penalty per cell (ramps on conflicted cells across iterations).
     pub hist_cost: Vec<f32>,
     /// Dense net ID lookup (`NetId -> 0..num_nets`).
@@ -337,6 +344,8 @@ impl RoutingGrid {
             dyn_single_net: vec![OWNER_FREE; total],
             dyn_hw_um: vec![0; total],
             dyn_wide_occ: vec![0; total],
+            dyn_sig_halo: vec![0; total],
+            dyn_via_halo: vec![0; total2d],
             hist_cost: vec![0.0; total],
             net_to_dense,
             dense_to_net,
