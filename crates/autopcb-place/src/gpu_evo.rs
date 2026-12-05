@@ -107,9 +107,11 @@ fn annealed_params(
 ) -> PlaceParams {
     let t = (iter as f32) / (total_iters.max(1) as f32);
     // Annealing schedule: wirelength dominates early; overlap separation ramps strongly in mid/late!
+    // Scale step size smoothly for ultra-deep schedules (e.g. 26,000 iterations) to avoid late oscillation.
+    let deep_damp = (260.0 / (total_iters.max(260) as f32)).powf(0.32).clamp(0.18, 1.0);
     let overlap_weight = 0.25 + 18.0 * t * t;
     let wire_weight = 1.6 * (1.0 - 0.55 * t);
-    let step_size = 0.35 * (1.0 - 0.65 * t).max(0.08);
+    let step_size = 0.35 * deep_damp * (1.0 - 0.80 * t).max(0.05);
     let damping = 0.68 * (1.0 - 0.35 * t);
     PlaceParams {
         pop_count,
@@ -235,15 +237,22 @@ fn evolve_on_wgpu(
         let total = pop_count * comp_count;
         let wg = total.div_ceil(64).max(1);
 
-        // Pre-upload 10-stage annealed parameter buffers so we batch 180 passes cleanly into 1 CommandEncoder!
-        let stages = 12u32;
+        // Adaptive annealing stages: fine 48-stage temperature schedule for ultra-deep runs (>= 4000 iters)
+        let stages: u32 = if iterations >= 4000 {
+            48
+        } else if iterations >= 1000 {
+            24
+        } else {
+            12
+        };
         let iters_per_stage = iterations.div_ceil(stages).max(1);
-        let mut stage_bgs_ab = Vec::new();
-        let mut stage_bgs_ba = Vec::new();
+        let total_dispatches = stages * iters_per_stage;
+        let mut stage_bgs_ab = Vec::with_capacity(stages as usize);
+        let mut stage_bgs_ba = Vec::with_capacity(stages as usize);
         for s in 0..stages {
             let p = annealed_params(
                 s * iters_per_stage,
-                stages * iters_per_stage,
+                total_dispatches,
                 pop_count,
                 comp_count,
                 board_w,
@@ -290,31 +299,52 @@ fn evolve_on_wgpu(
             mapped_at_creation: false,
         });
 
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("place_evo_encoder"),
-        });
+        // Submit in TDR-safe chunks (<= 250 dispatches per submission) so 26,000+ iterations
+        // run smoothly on consumer Windows GPUs without ever triggering the 2s Vulkan TDR timeout!
+        const CHUNK_ITERS: u32 = 250;
         let mut ping = true;
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("place_64pop_evo"),
-                timestamp_writes: None,
+        let mut remaining_total = total_dispatches;
+        let mut stage_idx = 0usize;
+        let mut stage_rem = iters_per_stage;
+        while remaining_total > 0 {
+            let chunk_budget = remaining_total.min(CHUNK_ITERS);
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("place_evo_encoder"),
             });
-            pass.set_pipeline(&pipeline);
-            for s in 0..(stages as usize) {
-                for _ in 0..iters_per_stage {
-                    if ping {
-                        pass.set_bind_group(0, &stage_bgs_ab[s], &[]);
-                    } else {
-                        pass.set_bind_group(0, &stage_bgs_ba[s], &[]);
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("place_evo_chunk"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&pipeline);
+                let mut done_in_chunk = 0u32;
+                while done_in_chunk < chunk_budget && stage_idx < stages as usize {
+                    let take = (chunk_budget - done_in_chunk).min(stage_rem);
+                    for _ in 0..take {
+                        if ping {
+                            pass.set_bind_group(0, &stage_bgs_ab[stage_idx], &[]);
+                        } else {
+                            pass.set_bind_group(0, &stage_bgs_ba[stage_idx], &[]);
+                        }
+                        pass.dispatch_workgroups(wg, 1, 1);
+                        ping = !ping;
                     }
-                    pass.dispatch_workgroups(wg, 1, 1);
-                    ping = !ping;
+                    done_in_chunk += take;
+                    stage_rem -= take;
+                    if stage_rem == 0 {
+                        stage_idx += 1;
+                        stage_rem = iters_per_stage;
+                    }
                 }
             }
+            remaining_total -= chunk_budget;
+            if remaining_total == 0 {
+                let final_buf = if ping { &buf_a } else { &buf_b };
+                encoder.copy_buffer_to_buffer(final_buf, 0, &readback, 0, byte_len);
+            }
+            queue.submit(Some(encoder.finish()));
+            device.poll(wgpu::Maintain::Wait);
         }
-        let final_buf = if ping { &buf_a } else { &buf_b };
-        encoder.copy_buffer_to_buffer(final_buf, 0, &readback, 0, byte_len);
-        queue.submit(Some(encoder.finish()));
 
         let slice = readback.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();

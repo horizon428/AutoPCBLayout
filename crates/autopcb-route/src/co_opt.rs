@@ -27,6 +27,8 @@ use std::collections::{HashMap, HashSet};
 #[derive(Copy, Clone, Debug)]
 pub struct CoOptConfig {
     pub max_rounds: u32,
+    /// Consecutive rejected rounds before early-stopping convergence (after exhausting escape hops).
+    pub patience: u32,
     pub detour_threshold: f64,
     pub max_nudges_per_round: usize,
     pub edge_margin_mm: f32,
@@ -36,7 +38,8 @@ pub struct CoOptConfig {
 impl Default for CoOptConfig {
     fn default() -> Self {
         Self {
-            max_rounds: 9,
+            max_rounds: 1000,
+            patience: 36,
             detour_threshold: 1.28,
             max_nudges_per_round: 28,
             edge_margin_mm: 0.55,
@@ -116,6 +119,7 @@ enum SearchMode {
     Forward,
     ReverseOrtho,
     CorridorShove,
+    EscapeShake,
 }
 
 /// Runs closed-loop Bidirectional SI-Guided Place↔Route Co-Optimization on a placed `CanonicalBoard`.
@@ -182,9 +186,16 @@ pub fn co_optimize_place_and_route(
     let mut last_round_moves: Vec<(ComponentId, f32, f32, i32)> = Vec::new();
     let mut mode = SearchMode::Forward;
     let mut consecutive_rejects = 0u32;
+    // Multi-hop Basin-Hopping state: `working_board` can chain up to 3 lateral moves to escape
+    // local minima (e.g., move blocker A -> shift B -> open corridor), while `best_board`
+    // strictly preserves the global Pareto-optimal Hall-of-Fame layout!
+    let mut working_board = best_board.clone();
+    let mut working_metrics = best_metrics.clone();
+    let mut chain_depth = 0u32;
 
+    let co_start = std::time::Instant::now();
     for round in 1..=co_cfg.max_rounds {
-        let trouble_names: HashSet<String> = best_metrics
+        let trouble_names: HashSet<String> = working_metrics
             .iter()
             .filter(|m| {
                 m.routed_connections < m.total_connections
@@ -195,7 +206,7 @@ pub fn co_optimize_place_and_route(
             .map(|m| m.net_name.clone())
             .collect();
 
-        let unrouted_names: HashSet<String> = best_metrics
+        let unrouted_names: HashSet<String> = working_metrics
             .iter()
             .filter(|m| m.routed_connections < m.total_connections || m.conflicted)
             .map(|m| m.net_name.clone())
@@ -205,7 +216,7 @@ pub fn co_optimize_place_and_route(
             break;
         }
 
-        let mut cand_board = best_board.clone();
+        let mut cand_board = working_board.clone();
         cand_board.tracks.clear();
         cand_board.vias.clear();
 
@@ -213,6 +224,7 @@ pub fn co_optimize_place_and_route(
             SearchMode::Forward => "Forward+正向推进",
             SearchMode::ReverseOrtho => "Reverse/Ortho反向纠偏",
             SearchMode::CorridorShove => "CorridorShove通道推挤",
+            SearchMode::EscapeShake => "BasinHop跳出局部极值",
         };
 
         let (spun, nudged, shoved, round_moves) = apply_bidirectional_shove_adjustments(
@@ -227,6 +239,7 @@ pub fn co_optimize_place_and_route(
             mode,
             co_cfg,
             round,
+            consecutive_rejects,
         );
 
         if spun == 0 && nudged == 0 && shoved == 0 {
@@ -256,10 +269,28 @@ pub fn co_optimize_place_and_route(
             .map(|t| t.routed_connections)
             .unwrap_or(0);
         let delta_e = cand_si.si_energy - best_si.si_energy;
+        let delta_si = cand_si.si_score - best_si.si_score;
+        let conflict_ok = cand_report.conflict_cells <= best_report.conflict_cells;
         let p0_ok = cand_p0_routed >= best_p0_routed;
-        let comp_ok = cand_report.completion_pct + 0.5 >= best_report.completion_pct
-            || cand_report.conflict_cells < best_report.conflict_cells;
-        let accepted = delta_e < -1.0 && p0_ok && comp_ok;
+
+        // Pareto-dominant global acceptance hierarchy:
+        // 1. Strict conflict reduction (preserving P0)
+        // 2. Strict P0 critical net routing breakthrough
+        // 3. Strict whole-board routed-connection breakthrough without SI degradation
+        // 4. Higher SI score or lower SI energy at equal-or-better completion & P0
+        let conflict_improved = cand_report.conflict_cells < best_report.conflict_cells && p0_ok;
+        let p0_breakthrough = conflict_ok
+            && cand_p0_routed > best_p0_routed
+            && cand_report.completion_pct + 0.4 >= best_report.completion_pct;
+        let comp_breakthrough = conflict_ok
+            && p0_ok
+            && cand_report.routed_connections > best_report.routed_connections
+            && delta_si >= -0.15;
+        let quality_improved = conflict_ok
+            && p0_ok
+            && cand_report.routed_connections >= best_report.routed_connections
+            && (delta_si > 0.08 || (delta_e < -1.0 && delta_si >= -0.05));
+        let accepted = conflict_improved || p0_breakthrough || comp_breakthrough || quality_improved;
 
         rounds.push(CoOptRoundLog {
             round,
@@ -282,14 +313,19 @@ pub fn co_optimize_place_and_route(
             accepted,
         });
 
+        let mut status_tag = if accepted { "ACCEPT" } else { "reject" };
+
         last_round_moves = round_moves;
 
         if accepted {
-            // SI improved (ΔE < 0): commit board & reinforce momentum in the winning direction!
-            best_board = cand_board;
+            // Global improvement: commit Hall-of-Fame `best_board` + sync `working_board`!
+            best_board = cand_board.clone();
             best_report = cand_report;
-            best_metrics = cand_metrics;
+            best_metrics = cand_metrics.clone();
             best_si = cand_si;
+            working_board = cand_board;
+            working_metrics = cand_metrics;
+            chain_depth = 0;
             total_spun += spun;
             total_nudged += nudged;
             total_shoved += shoved;
@@ -305,22 +341,62 @@ pub fn co_optimize_place_and_route(
                 SearchMode::Forward
             };
         } else {
-            // SI worsened (ΔE >= 0): roll back board and flip to Reverse/Orthogonal or CorridorShove!
             consecutive_rejects += 1;
-            mode = match mode {
-                SearchMode::Forward => SearchMode::ReverseOrtho,
-                SearchMode::ReverseOrtho => {
-                    if !unrouted_names.is_empty() {
-                        SearchMode::CorridorShove
-                    } else {
-                        SearchMode::Forward
-                    }
-                }
-                SearchMode::CorridorShove => SearchMode::ReverseOrtho,
-            };
-            if consecutive_rejects >= 5 {
-                break;
+            // Multi-hop Basin-Hopping: when stuck on a local plateau, allow up to 3 lateral
+            // zero-conflict exploratory hops on `working_board` so cooperative multi-step moves
+            // can unlock blocked corridors, then snap back to `best_board`!
+            let can_chain_hop = consecutive_rejects >= 3
+                && chain_depth < 3
+                && cand_report.conflict_cells == 0
+                && cand_report.completion_pct + 1.8 >= best_report.completion_pct;
+            if can_chain_hop {
+                working_board = cand_board;
+                working_metrics = cand_metrics;
+                chain_depth += 1;
+                status_tag = "hop->";
+            } else {
+                working_board = best_board.clone();
+                working_metrics = best_metrics.clone();
+                chain_depth = 0;
             }
+
+            if consecutive_rejects >= 4 && consecutive_rejects.is_multiple_of(3) {
+                mode = SearchMode::EscapeShake;
+            } else {
+                mode = match mode {
+                    SearchMode::Forward => SearchMode::ReverseOrtho,
+                    SearchMode::ReverseOrtho => {
+                        if !unrouted_names.is_empty() {
+                            SearchMode::CorridorShove
+                        } else {
+                            SearchMode::Forward
+                        }
+                    }
+                    SearchMode::CorridorShove => SearchMode::ReverseOrtho,
+                    SearchMode::EscapeShake => SearchMode::CorridorShove,
+                };
+            }
+        }
+
+        eprintln!(
+            "  [co-opt R{:03}/{}] {:<16} comp={:5.1}%({:3}) conf={} wire={:6.1}mm vias={:3} SI={:5.2}({:+5.2}) E={:7.1} {:<6} | {:.1}s",
+            round,
+            co_cfg.max_rounds,
+            action_label,
+            rounds.last().unwrap().completion_pct,
+            if accepted { best_report.routed_connections } else { (rounds.last().unwrap().completion_pct / 100.0 * best_report.total_connections as f64).round() as usize },
+            rounds.last().unwrap().conflict_cells,
+            rounds.last().unwrap().total_wire_length_mm,
+            rounds.last().unwrap().total_vias,
+            rounds.last().unwrap().si_score,
+            delta_si,
+            rounds.last().unwrap().si_energy,
+            status_tag,
+            co_start.elapsed().as_secs_f64(),
+        );
+
+        if consecutive_rejects >= co_cfg.patience.max(1) {
+            break;
         }
     }
 
@@ -371,6 +447,7 @@ fn apply_bidirectional_shove_adjustments(
     mode: SearchMode,
     cfg: CoOptConfig,
     round: u32,
+    consecutive_rejects: u32,
 ) -> (usize, usize, usize, Vec<CompMoveRecord>) {
     let trouble_nids: HashSet<NetId> = board
         .nets
@@ -391,7 +468,7 @@ fn apply_bidirectional_shove_adjustments(
     let mut executed_moves: Vec<(ComponentId, f32, f32, i32)> = Vec::new();
 
     // Strategy 1: Corridor-Opening Perpendicular Component Push-and-Shove for unrouted nets!
-    if mode == SearchMode::CorridorShove && !unrouted_nids.is_empty() {
+    if matches!(mode, SearchMode::CorridorShove | SearchMode::EscapeShake) && !unrouted_nids.is_empty() {
         let mut corridor_targets: Vec<(ComponentId, f32, f32)> = Vec::new();
         let mut seen = HashSet::new();
 
@@ -449,9 +526,22 @@ fn apply_bidirectional_shove_adjustments(
             }
         }
 
+        // Rotate corridor targets by round so deep multi-round searches unblock ALL choked regions!
+        if !corridor_targets.is_empty() {
+            let rot = ((round as usize).wrapping_mul(5) + consecutive_rejects as usize * 3)
+                % corridor_targets.len();
+            corridor_targets.rotate_left(rot);
+        }
+        let hpwl_budget = if mode == SearchMode::EscapeShake { 1.45 } else { 0.85 };
+        let scale_set: [f32; 3] = if mode == SearchMode::EscapeShake {
+            [1.5, 2.25, -1.5]
+        } else {
+            [1.0, 1.5, -1.0]
+        };
+
         for (cid, px, py) in corridor_targets.into_iter().take(12) {
-            // Try pushing perpendicular by 0.8mm or 1.2mm (with cascaded neighbor shove!)
-            for scale in [1.0f32, 1.5, -1.0] {
+            // Try pushing perpendicular by 0.8mm..1.8mm (with cascaded neighbor shove!)
+            for scale in scale_set {
                 let dx = quantize_02(px * scale);
                 let dy = quantize_02(py * scale);
                 if let Some((shoved_n, delta_hpwl)) = try_shove_transform_with_si_check(
@@ -465,7 +555,7 @@ fn apply_bidirectional_shove_adjustments(
                     0,
                     &trouble_nids,
                     cfg,
-                    0.85, // allow tiny local HPWL trade-off (<= 0.85mm) to open a blocked routing highway!
+                    hpwl_budget, // allow small local HPWL trade-off to open a blocked routing highway!
                 ) {
                     let _ = delta_hpwl;
                     nudged_cnt += 1;
@@ -572,6 +662,13 @@ fn apply_bidirectional_shove_adjustments(
 
     let already_moved: HashSet<ComponentId> = executed_moves.iter().map(|m| m.0).collect();
 
+    // Diversify component selection across deep multi-round searches when exploring past initial plateau
+    if consecutive_rejects >= 2 && scored_comps.len() > cfg.max_nudges_per_round {
+        let shift = ((round as usize).wrapping_mul(7) + consecutive_rejects as usize * 5)
+            % scored_comps.len();
+        scored_comps.rotate_left(shift);
+    }
+
     for (_, cid) in scored_comps.into_iter().take(cfg.max_nudges_per_round) {
         if already_moved.contains(&cid) {
             continue;
@@ -629,10 +726,13 @@ fn apply_bidirectional_shove_adjustments(
                 }
             }
         }
-        let step_scales: &[f32] = match round % 3 {
+        let step_scales: &[f32] = match (round + consecutive_rejects) % 6 {
+            0 => &[0.2, 0.4, 0.8],
             1 => &[0.4, 0.8, 1.2],
             2 => &[0.6, 1.0, 1.6],
-            _ => &[0.4, 0.8, 1.4],
+            3 => &[0.4, 0.8, 1.4],
+            4 => &[0.8, 1.4, 2.0],
+            _ => &[0.2, 0.6, 1.2],
         };
         const DIRS8: [(f32, f32); 8] = [
             (1.0, 0.0),

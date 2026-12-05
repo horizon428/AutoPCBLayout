@@ -65,10 +65,10 @@ enum Commands {
         #[arg(long, conflicts_with = "single_side")]
         dual_side: bool,
         /// Parallel GPU evolution population count.
-        #[arg(long, default_value_t = 64)]
+        #[arg(long, default_value_t = 96)]
         pop: u32,
         /// Annealed physics evolution iterations.
-        #[arg(long, default_value_t = 180)]
+        #[arg(long, default_value_t = 26_000)]
         iters: u32,
         /// Force CPU Rayon fallback instead of wgpu GPU evolution.
         #[arg(long)]
@@ -113,6 +113,18 @@ enum Commands {
         /// Also export one-click manufacturing ZIP bundle (`fab_bundle.zip`).
         #[arg(long)]
         export_fab: bool,
+        /// Parallel GPU placement population count.
+        #[arg(long, default_value_t = 96)]
+        place_pop: u32,
+        /// GPU annealed physics placement iterations.
+        #[arg(long, default_value_t = 26_000)]
+        place_iters: u32,
+        /// Maximum closed-loop bidirectional SI co-optimization rounds.
+        #[arg(long, default_value_t = 1000)]
+        co_opt_rounds: u32,
+        /// Consecutive non-improving rounds before co-opt early stopping.
+        #[arg(long, default_value_t = 36)]
+        co_opt_patience: u32,
     },
     /// Run full M0 verification (GPU/CPU DRC, 2.5D thermal/IR-drop, SI/RF CPWG & split-plane).
     Verify {
@@ -492,24 +504,34 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             out_dir,
             profile,
             export_fab,
+            place_pop,
+            place_iters,
+            co_opt_rounds,
+            co_opt_patience,
         } => {
             let t0 = Instant::now();
             let board = import_auto(&input)?;
             fs::create_dir_all(&out_dir)?;
 
             // Stage 1: M1.8 Hierarchical Functional-Block GPU Placement
-            let placed = auto_place_board(&board, PlaceConfig::default())?;
+            let place_cfg = PlaceConfig {
+                population_count: place_pop,
+                iterations: place_iters,
+                ..PlaceConfig::default()
+            };
+            let placed = auto_place_board(&board, place_cfg)?;
             fs::write(
                 out_dir.join("placement_report.json"),
                 serde_json::to_string_pretty(&placed.report)?,
             )?;
 
             // Stage 2: M2 PathFinder 45° Auto-Routing + Place/Route Co-Optimization + GND Pour & Stitching
-            let routed = co_optimize_board(
-                &placed.board,
-                RouteConfig::default(),
-                CoOptConfig::default(),
-            )?;
+            let co_cfg = CoOptConfig {
+                max_rounds: co_opt_rounds,
+                patience: co_opt_patience,
+                ..CoOptConfig::default()
+            };
+            let routed = co_optimize_board(&placed.board, RouteConfig::default(), co_cfg)?;
             fs::write(
                 out_dir.join("route_report.json"),
                 serde_json::to_string_pretty(&routed.report)?,

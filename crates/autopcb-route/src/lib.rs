@@ -150,9 +150,23 @@ mod tests {
             }
         }
 
-        let placed = auto_place_board(&board, PlaceConfig::default()).expect("placement ok");
-        let routed = co_optimize_board(&placed.board, RouteConfig::default(), CoOptConfig::default())
-            .expect("co-opt route ok");
+        let placed = auto_place_board(
+            &board,
+            PlaceConfig {
+                iterations: 260,
+                ..PlaceConfig::default()
+            },
+        )
+        .expect("placement ok");
+        let routed = co_optimize_board(
+            &placed.board,
+            RouteConfig::default(),
+            CoOptConfig {
+                max_rounds: 6,
+                ..CoOptConfig::default()
+            },
+        )
+        .expect("co-opt route ok");
         assert_eq!(routed.report.final_route.conflict_cells, 0);
         assert_eq!(routed.report.final_route.same_layer_crossings, 0);
         assert!((routed.report.final_completion_pct - 100.0).abs() < 1e-3);

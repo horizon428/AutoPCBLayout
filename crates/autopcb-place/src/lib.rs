@@ -46,7 +46,7 @@ impl Default for PlaceConfig {
     fn default() -> Self {
         Self {
             population_count: 96,
-            iterations: 260,
+            iterations: 26_000,
             edge_margin_mm: 0.6,
             component_gap_mm: 0.35,
             allow_dual_side: None,
@@ -840,7 +840,14 @@ mod tests {
             }
         }
 
-        let res = auto_place_board(&board, PlaceConfig::default()).expect("placement succeeds");
+        let res = auto_place_board(
+            &board,
+            PlaceConfig {
+                iterations: 260,
+                ..PlaceConfig::default()
+            },
+        )
+        .expect("placement succeeds");
         assert_eq!(res.report.overlap_count, 0);
         assert_eq!(res.report.out_of_bounds_count, 0);
         assert_eq!(res.report.polygon_oob_count, 0);

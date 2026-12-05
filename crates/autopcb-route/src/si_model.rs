@@ -80,10 +80,10 @@ pub fn evaluate_board_si(
             .unwrap_or((PriorityTier::P3Standard, 1.0, false));
         let miss = m.total_connections.saturating_sub(m.routed_connections) as f64;
         let tier_miss_w = match tier {
-            PriorityTier::P0CriticalSiRf => 65.0,
-            PriorityTier::P1PowerTrunk => 32.0,
-            PriorityTier::P2BusInterface => 22.0,
-            PriorityTier::P3Standard => 14.0,
+            PriorityTier::P0CriticalSiRf => 180.0,
+            PriorityTier::P1PowerTrunk => 95.0,
+            PriorityTier::P2BusInterface => 65.0,
+            PriorityTier::P3Standard => 45.0,
         };
         unrouted_penalty += miss * tier_miss_w;
         if m.conflicted {
